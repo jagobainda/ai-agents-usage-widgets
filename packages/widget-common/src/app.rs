@@ -183,7 +183,7 @@ pub fn run_widget(provider: Box<dyn UsageProvider>, config: &'static WidgetConfi
         }
     }));
 
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let msg = if event.id == view_details_id {
             WM_APP_OPEN_POPUP
         } else if event.id == refresh_id {
@@ -196,7 +196,7 @@ pub fn run_widget(provider: Box<dyn UsageProvider>, config: &'static WidgetConfi
         unsafe {
             PostMessageW(hwnd_raw as HWND, msg, 0, 0);
         }
-    }));
+    })));
 
     let slot_for_listener = Arc::clone(&slot);
     state.add_listener(move || {
