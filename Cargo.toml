@@ -19,7 +19,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.1"
 tempfile = "3"
 toml = "1.2.2"
-tray-icon = { version = "0.26.1", default-features = false }
+tray-icon = { version = "0.27.0", default-features = false }
 ureq = { version = "3.5.2", features = ["json", "platform-verifier"] }
 which = "8"
 winit = { version = "0.30.13", default-features = false }
