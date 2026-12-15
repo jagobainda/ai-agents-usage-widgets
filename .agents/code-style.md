@@ -4,7 +4,10 @@
 
 - Use the default rustfmt configuration. Keep formatting and Clippy aligned
   with [the CI gates](build-and-validation.md), including `-D warnings` for
-  Clippy. The repository has no `rustfmt.toml`, `clippy.toml` or `[lints]` table.
+  Clippy. The repository has no `rustfmt.toml` or `clippy.toml`; shared
+  `unsafe` lints are configured in `[workspace.lints]` in the
+  [workspace root](../Cargo.toml) and inherited via `[lints] workspace = true`
+  in each crate manifest.
 
 ## Language usage
 
