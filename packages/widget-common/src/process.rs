@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, PipeReader};
+use std::marker::PhantomData;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 pub struct HiddenProcess {
@@ -34,9 +35,10 @@ impl HiddenProcess {
     pub fn spawn(
         executable: &Path,
         args: &[&str],
-        child_stdin: impl AsRawHandle,
+        child_stdin: impl Into<OwnedHandle>,
         env_override: Option<(&str, &str)>,
     ) -> io::Result<(Self, PipeReader, PipeReader)> {
+        let child_stdin = child_stdin.into();
         let (stdout, child_stdout) = io::pipe()?;
         let (stderr, child_stderr) = io::pipe()?;
         let child_pipes = [
@@ -45,17 +47,18 @@ impl HiddenProcess {
             child_stderr.as_raw_handle(),
         ];
         for pipe in child_pipes {
-            // SAFETY: Each pipe end is owned locally and the parent ends remain non-inheritable.
+            // SAFETY: Each handle is owned locally by child_stdin, child_stdout, or child_stderr,
+            // and parent pipe ends remain non-inheritable.
             check(unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
         }
 
         let job = kill_on_close_job()?;
         let jobs = [job.as_raw_handle()];
         let mut attributes = ProcessAttributes::new()?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &child_pipes)?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        attributes.set_handle_list(&child_pipes)?;
+        attributes.set_job_list(&jobs)?;
         let startup = STARTUPINFOEXW {
-            StartupInfo: windows_sys::Win32::System::Threading::STARTUPINFOW {
+            StartupInfo: STARTUPINFOW {
                 cb: size_of::<STARTUPINFOEXW>() as u32,
                 dwFlags: STARTF_USESTDHANDLES,
                 hStdInput: child_pipes[0],
@@ -63,13 +66,17 @@ impl HiddenProcess {
                 hStdError: child_pipes[2],
                 ..Default::default()
             },
-            lpAttributeList: attributes.list,
+            lpAttributeList: attributes.as_mut_ptr(),
         };
         let (program, mut arguments) = command_line(executable, args)?;
         let environment = env_override.map(environment_block);
+        let env_ptr = environment
+            .as_ref()
+            .map_or(null(), |block| block.as_ptr().cast());
         let mut process = PROCESS_INFORMATION::default();
-        // SAFETY: The startup data, pipes and job outlive CreateProcessW. Windows assigns
-        // the job before the launcher can create children.
+        // SAFETY: program and arguments are NUL-terminated UTF-16 (arguments mutable), env_ptr
+        // is null or a double-NUL-terminated UTF-16 block, (&raw const startup).cast() preserves
+        // provenance over the full STARTUPINFOEXW, and attributes, pipes, and job outlive the call.
         check(unsafe {
             CreateProcessW(
                 program.as_ptr(),
@@ -78,17 +85,17 @@ impl HiddenProcess {
                 null(),
                 1,
                 CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                environment
-                    .as_ref()
-                    .map_or(null(), |block| block.as_ptr().cast()),
+                env_ptr,
                 null(),
-                &startup.StartupInfo,
+                (&raw const startup).cast::<STARTUPINFOW>(),
                 &mut process,
             )
         })?;
 
-        // SAFETY: On success CreateProcessW returns owned process and thread handles.
+        // SAFETY: CreateProcessW succeeded and returned a new non-null owned process handle.
         let main = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+        // SAFETY: CreateProcessW succeeded and returned a new non-null owned primary thread handle,
+        // which is closed immediately on drop.
         drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
         Ok((
             Self {
@@ -220,10 +227,12 @@ fn environment_block((key, value): (&str, &str)) -> Vec<u16> {
     block
 }
 
-pub fn wait(handle: &impl AsRawHandle, timeout: Duration) -> io::Result<bool> {
+pub fn wait(handle: &impl AsHandle, timeout: Duration) -> io::Result<bool> {
     let millis = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
-    // SAFETY: The process or thread handle remains owned for the duration of the wait.
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) } {
+    let raw = handle.as_handle().as_raw_handle();
+    // SAFETY: BorrowedHandle guarantees raw is a valid open handle for the duration of the wait,
+    // and millis is strictly less than INFINITE.
+    match unsafe { WaitForSingleObject(raw, millis) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_FAILED => Err(io::Error::last_os_error()),
         _ => Ok(false),
@@ -236,14 +245,15 @@ fn kill_on_close_job() -> io::Result<OwnedHandle> {
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: CreateJobObjectW returned a new owned handle.
+    // SAFETY: CreateJobObjectW returned a new non-null owned handle.
     let job = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: The info class matches the buffer type and length.
+    let job_raw = job.as_raw_handle();
+    // SAFETY: job_raw is an open job handle and JobObjectExtendedLimitInformation matches limits and its size.
     check(unsafe {
         SetInformationJobObject(
-            job.as_raw_handle(),
+            job_raw,
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
             size_of_val(&limits) as u32,
@@ -252,12 +262,12 @@ fn kill_on_close_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-struct ProcessAttributes {
-    list: LPPROC_THREAD_ATTRIBUTE_LIST,
-    _buffer: Vec<usize>,
+struct ProcessAttributes<'a> {
+    buffer: Vec<usize>,
+    _handles: PhantomData<&'a [HANDLE]>,
 }
 
-impl ProcessAttributes {
+impl<'a> ProcessAttributes<'a> {
     fn new() -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: The documented sizing call uses a null list and a valid size pointer.
@@ -267,19 +277,36 @@ impl ProcessAttributes {
         }
         let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
         let list = buffer.as_mut_ptr().cast();
-        // SAFETY: The buffer is aligned and large enough for the initialized attribute list.
+        // SAFETY: The buffer is usize-aligned and large enough for the initialized attribute list.
         check(unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) })?;
         Ok(Self {
-            list,
-            _buffer: buffer,
+            buffer,
+            _handles: PhantomData,
         })
     }
 
-    fn set(&mut self, key: u32, handles: &[HANDLE]) -> io::Result<()> {
-        // SAFETY: Callers keep each handle array alive until both the spawn and list deletion.
+    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buffer.as_mut_ptr().cast()
+    }
+
+    fn set_handle_list(&mut self, handles: &'a [HANDLE]) -> io::Result<()> {
+        self.set_handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)
+    }
+
+    fn set_job_list(&mut self, handles: &'a [HANDLE]) -> io::Result<()> {
+        self.set_handles(PROC_THREAD_ATTRIBUTE_JOB_LIST, handles)
+    }
+
+    fn set_handles(&mut self, key: u32, handles: &'a [HANDLE]) -> io::Result<()> {
+        if handles.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let list = self.as_mut_ptr();
+        // SAFETY: list was initialized in new(), key expects a HANDLE slice, handles is non-empty,
+        // and lifetime 'a guarantees handles outlives Self including Drop.
         check(unsafe {
             UpdateProcThreadAttribute(
-                self.list,
+                list,
                 0,
                 key as usize,
                 handles.as_ptr().cast(),
@@ -291,10 +318,11 @@ impl ProcessAttributes {
     }
 }
 
-impl Drop for ProcessAttributes {
+impl Drop for ProcessAttributes<'_> {
     fn drop(&mut self) {
-        // SAFETY: The list is initialized and the backing buffer drops after deletion.
-        unsafe { DeleteProcThreadAttributeList(self.list) };
+        let list = self.as_mut_ptr();
+        // SAFETY: The list was initialized in new() and the backing buffer drops after deletion.
+        unsafe { DeleteProcThreadAttributeList(list) };
     }
 }
 

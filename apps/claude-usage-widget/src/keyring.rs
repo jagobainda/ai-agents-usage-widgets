@@ -33,37 +33,67 @@ fn decode_utf16le(blob: &[u8]) -> Option<String> {
 
 #[cfg(windows)]
 pub fn read(target: &str) -> io::Result<Option<Credential>> {
-    use std::{ptr, slice};
+    use std::ptr::{self, NonNull};
+    use std::slice;
 
     use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
-    use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredFree, CredReadW};
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+    };
+
+    struct CredGuard(NonNull<CREDENTIALW>);
+
+    impl CredGuard {
+        fn as_ref(&self) -> &CREDENTIALW {
+            // SAFETY: CredReadW returned this non-null, aligned, initialized CREDENTIALW
+            // allocation, and CredGuard owns it exclusively until Drop with no mutable alias.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl Drop for CredGuard {
+        fn drop(&mut self) {
+            // SAFETY: self.0 was allocated by CredReadW and is freed exactly once here.
+            unsafe { CredFree(self.0.as_ptr().cast()) };
+        }
+    }
 
     let target = widget_common::utils::encode_wide(target);
     let mut credential = ptr::null_mut();
-    // SAFETY: CredReadW returns a single allocation owning its username and blob pointers.
-    unsafe {
-        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) == 0 {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
-        let value = &*credential;
-        let mut user = String::new();
-        if !value.UserName.is_null() {
-            let len = (0..).take_while(|&i| *value.UserName.add(i) != 0).count();
-            user = String::from_utf16_lossy(slice::from_raw_parts(value.UserName, len));
-        }
-        let blob = if value.CredentialBlobSize == 0 || value.CredentialBlob.is_null() {
-            Vec::new()
+    // SAFETY: target is a NUL-terminated UTF-16 string alive for the call and &mut credential
+    // is a writable out-pointer for the CREDENTIALW allocation.
+    let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+            Ok(None)
         } else {
-            slice::from_raw_parts(value.CredentialBlob, value.CredentialBlobSize as usize).to_vec()
+            Err(error)
         };
-        CredFree(credential.cast());
-        Ok(Some(Credential { user, blob }))
     }
+    let Some(credential) = NonNull::new(credential) else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    let guard = CredGuard(credential);
+    let value = guard.as_ref();
+    let user = if value.UserName.is_null() {
+        String::new()
+    } else {
+        // SAFETY: UserName is a non-null NUL-terminated UTF-16 string inside the CREDENTIALW
+        // allocation kept alive by guard.
+        unsafe { widget_common::utils::wide_ptr_to_string(value.UserName) }
+    };
+    let blob = if value.CredentialBlobSize == 0 || value.CredentialBlob.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: CredentialBlob is non-null and valid for CredentialBlobSize bytes inside
+        // the CREDENTIALW allocation kept alive by guard.
+        let bytes = unsafe {
+            slice::from_raw_parts(value.CredentialBlob, value.CredentialBlobSize as usize)
+        };
+        bytes.to_vec()
+    };
+    Ok(Some(Credential { user, blob }))
 }
 
 #[cfg(not(windows))]

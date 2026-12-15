@@ -528,17 +528,23 @@ fn fonts() -> FontDefinitions {
 }
 
 fn home_position(ctx: &egui::Context, size: Vec2) -> Pos2 {
-    let (screen_px, dpi) = unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let (mut dpi_x, mut dpi_y) = (96, 96);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        let screen = vec2(
-            GetSystemMetrics(SM_CXSCREEN) as f32,
-            GetSystemMetrics(SM_CYSCREEN) as f32,
-        );
-        (screen, dpi_x as f32)
-    };
-    let scale = dpi / 96.0;
+    // SAFETY: MonitorFromPoint takes a POINT by value and a valid flag, returning an HMONITOR or null.
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut dpi = 96u32;
+    if !monitor.is_null() {
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        // SAFETY: monitor is a non-null HMONITOR from MonitorFromPoint and &mut dpi_x/&mut dpi_y are writable.
+        let hr = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        if hr >= 0 && dpi_x > 0 {
+            dpi = dpi_x;
+        }
+    }
+    // SAFETY: GetSystemMetrics takes only a metric index and has no pointer preconditions.
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: GetSystemMetrics takes only a metric index and has no pointer preconditions.
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let screen_px = vec2(screen_w as f32, screen_h as f32);
+    let scale = dpi as f32 / 96.0;
     let pos = (screen_px / scale - size - vec2(20.0, 60.0)).max(Vec2::ZERO);
     (pos * scale / ctx.pixels_per_point()).to_pos2()
 }

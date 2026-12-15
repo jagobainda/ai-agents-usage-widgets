@@ -102,7 +102,7 @@ fn parse_guid(text: &str) -> Option<u128> {
 }
 
 mod windows {
-    use crate::utils::encode_wide;
+    use crate::utils::{encode_wide, wide_ptr_to_string};
     use std::io;
     use std::ptr::{null, null_mut};
 
@@ -121,6 +121,16 @@ mod windows {
 
     pub struct WindowsRegistry;
 
+    struct CoTaskMemStr(PWSTR);
+
+    impl Drop for CoTaskMemStr {
+        fn drop(&mut self) {
+            // SAFETY: self.0 is either null (a no-op for CoTaskMemFree) or a COM buffer
+            // returned by SHGetKnownFolderPath and owned exclusively by this guard.
+            unsafe { CoTaskMemFree(self.0.cast()) };
+        }
+    }
+
     impl super::Registry for WindowsRegistry {
         fn tray_entry_keys_and_paths(&self) -> io::Result<Vec<(String, String)>> {
             let root = Key::open(TRAY_KEY, KEY_READ)?;
@@ -137,21 +147,20 @@ mod windows {
         }
 
         fn known_folder(&self, id: u128) -> Option<String> {
+            let guid = GUID::from_u128(id);
             let mut path: PWSTR = null_mut();
+            // SAFETY: guid is a valid GUID reference, hToken is null for the current user,
+            // and &mut path is writable; path is wrapped in CoTaskMemStr immediately so it
+            // is freed even on failure or panic.
             let hr = unsafe {
-                SHGetKnownFolderPath(
-                    &GUID::from_u128(id),
-                    KF_FLAG_DEFAULT as u32,
-                    null_mut(),
-                    &mut path,
-                )
+                SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT as u32, null_mut(), &mut path)
             };
-            let folder = (hr >= 0 && !path.is_null()).then(|| unsafe {
-                let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-                String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
-            });
-            unsafe { CoTaskMemFree(path as _) };
-            folder
+            let path = CoTaskMemStr(path);
+            (hr >= 0 && !path.0.is_null()).then(|| {
+                // SAFETY: SHGetKnownFolderPath succeeded and returned a non-null, aligned
+                // NUL-terminated UTF-16 COM string that stays alive until path drops.
+                unsafe { wide_ptr_to_string(path.0) }
+            })
         }
 
         fn promote(&self, subkey: &str) -> io::Result<()> {
@@ -182,25 +191,26 @@ mod windows {
 
     impl Key {
         fn open(path: &str, access: REG_SAM_FLAGS) -> io::Result<Key> {
+            let path = encode_wide(path);
             let mut hkey = null_mut();
-            check(unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    encode_wide(path).as_ptr(),
-                    0,
-                    access,
-                    &mut hkey,
-                )
-            })?;
+            // SAFETY: HKEY_CURRENT_USER is a valid predefined key, path is NUL-terminated UTF-16
+            // alive for the call, &mut hkey is writable, and hkey is wrapped only on ERROR_SUCCESS.
+            let code =
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, access, &mut hkey) };
+            check(code)?;
             Ok(Key(hkey))
         }
 
         fn create(path: &str) -> io::Result<Key> {
+            let path = encode_wide(path);
             let mut hkey = null_mut();
-            check(unsafe {
+            // SAFETY: HKEY_CURRENT_USER is a valid predefined key, path is NUL-terminated UTF-16
+            // alive for the call, optional class/security/disposition pointers may be null,
+            // &mut hkey is writable, and hkey is wrapped only on ERROR_SUCCESS.
+            let code = unsafe {
                 RegCreateKeyExW(
                     HKEY_CURRENT_USER,
-                    encode_wide(path).as_ptr(),
+                    path.as_ptr(),
                     0,
                     null(),
                     REG_OPTION_NON_VOLATILE,
@@ -209,7 +219,8 @@ mod windows {
                     &mut hkey,
                     null_mut(),
                 )
-            })?;
+            };
+            check(code)?;
             Ok(Key(hkey))
         }
 
@@ -218,6 +229,9 @@ mod windows {
             let mut buf = [0u16; 256];
             for index in 0.. {
                 let mut len = buf.len() as u32;
+                // SAFETY: self.0 is an open HKEY with KEY_READ, buf has capacity len (256 u16,
+                // covering the 255-character registry subkey name limit plus NUL), and optional
+                // class and last-write-time pointers may be null.
                 let code = unsafe {
                     RegEnumKeyExW(
                         self.0,
@@ -242,7 +256,9 @@ mod windows {
             let name = encode_wide(name);
             let mut kind: REG_VALUE_TYPE = 0;
             let mut size = 0u32;
-            check(unsafe {
+            // SAFETY: self.0 is an open HKEY with KEY_READ, name is NUL-terminated UTF-16,
+            // lpData is null to query type and byte length, and &mut kind/&mut size are writable.
+            let code = unsafe {
                 RegQueryValueExW(
                     self.0,
                     name.as_ptr(),
@@ -251,12 +267,18 @@ mod windows {
                     null_mut(),
                     &mut size,
                 )
-            })?;
+            };
+            check(code)?;
             if kind != REG_SZ {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            if size == 0 {
+                return Ok(String::new());
+            }
             let mut data = vec![0u16; (size as usize).div_ceil(2)];
-            check(unsafe {
+            // SAFETY: self.0 is an open HKEY with KEY_READ, name is NUL-terminated UTF-16,
+            // and data provides at least size writable bytes (size > 0, so the pointer is valid).
+            let code = unsafe {
                 RegQueryValueExW(
                     self.0,
                     name.as_ptr(),
@@ -265,29 +287,36 @@ mod windows {
                     data.as_mut_ptr().cast(),
                     &mut size,
                 )
-            })?;
+            };
+            check(code)?;
+            if kind != REG_SZ {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             data.truncate(size as usize / 2);
             let end = data.iter().position(|&u| u == 0).unwrap_or(data.len());
             Ok(String::from_utf16_lossy(&data[..end]))
         }
 
         fn set(&self, name: &str, kind: REG_VALUE_TYPE, bytes: &[u8]) -> io::Result<()> {
-            check(unsafe {
-                RegSetValueExW(
-                    self.0,
-                    encode_wide(name).as_ptr(),
-                    0,
-                    kind,
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                )
-            })
+            let name = encode_wide(name);
+            let len = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let data = if bytes.is_empty() {
+                null()
+            } else {
+                bytes.as_ptr()
+            };
+            // SAFETY: self.0 is an open HKEY with KEY_SET_VALUE, name is NUL-terminated UTF-16,
+            // and data is either null with len == 0 or valid for reading len bytes.
+            let code = unsafe { RegSetValueExW(self.0, name.as_ptr(), 0, kind, data, len) };
+            check(code)
         }
     }
 
     impl Drop for Key {
         fn drop(&mut self) {
-            unsafe { RegCloseKey(self.0) };
+            // SAFETY: Key is not Copy/Clone and wraps only an owned HKEY from RegOpenKeyExW
+            // or RegCreateKeyExW; close errors cannot be propagated from Drop.
+            let _ = unsafe { RegCloseKey(self.0) };
         }
     }
 

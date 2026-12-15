@@ -136,6 +136,27 @@ pub fn encode_wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
+/// # Safety
+/// `ptr` must be non-null, aligned for `u16`, and point to a NUL-terminated sequence of
+/// initialized `u16` code units within a single allocation (at most `isize::MAX` bytes) that
+/// remains valid and unmutated for the duration of this call.
+pub unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    loop {
+        // SAFETY: Caller guarantees ptr points to an initialized NUL-terminated u16 sequence
+        // within one allocation, so stepping by 1 until 0 stays in bounds and aligned.
+        let unit = unsafe { *ptr.wrapping_add(len) };
+        if unit == 0 {
+            break;
+        }
+        len += 1;
+    }
+    // SAFETY: Caller guarantees ptr is non-null, aligned, and valid for reads of len u16 units
+    // within a single allocation of at most isize::MAX bytes.
+    let units = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(units)
+}
+
 pub fn truthy(value: &serde_json::Value) -> bool {
     use serde_json::Value;
 
@@ -237,5 +258,23 @@ mod tests {
             assert_eq!(duration_label(Some(&minutes)), long);
             assert_eq!(duration_short_label(Some(&minutes)), short);
         }
+    }
+
+    #[test]
+    fn decodes_wide_pointers() {
+        let empty = [0u16];
+        // SAFETY: empty is a valid aligned NUL-terminated u16 slice on the stack.
+        let decoded_empty = unsafe { wide_ptr_to_string(empty.as_ptr()) };
+        assert_eq!(decoded_empty, "");
+
+        let text = encode_wide("C:\\Users\\clé\\🔑");
+        // SAFETY: text is a valid aligned NUL-terminated u16 buffer from encode_wide.
+        let decoded_text = unsafe { wide_ptr_to_string(text.as_ptr()) };
+        assert_eq!(decoded_text, "C:\\Users\\clé\\🔑");
+
+        let unpaired = [b'a' as u16, 0xD800, b'b' as u16, 0];
+        // SAFETY: unpaired is a valid aligned NUL-terminated u16 slice on the stack.
+        let decoded_unpaired = unsafe { wide_ptr_to_string(unpaired.as_ptr()) };
+        assert_eq!(decoded_unpaired, "a\u{FFFD}b");
     }
 }
