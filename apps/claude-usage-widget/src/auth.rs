@@ -30,7 +30,7 @@ impl From<ProviderError> for AuthError {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthToken {
     access_token: Value,
     refresh_token: Value,
@@ -142,10 +142,25 @@ fn token_integer(value: &Value) -> Result<i64, ProviderError> {
         .ok_or_else(|| ProviderError::new("ValueError: Invalid OAuth expiration"))
 }
 
+fn load_rotated_token(token: &OAuthToken, now_ms: i64) -> Option<OAuthToken> {
+    let path = token.source_path.as_ref()?;
+    let bytes = fs::read(path).ok()?;
+    let disk_token = parse_token(&bytes, Some(path.clone())).ok()?;
+    let changed = disk_token.access_token != token.access_token
+        || disk_token.refresh_token != token.refresh_token;
+    (changed && !disk_token.is_expired(now_ms)).then_some(disk_token)
+}
+
 pub fn refresh_token(
     token: OAuthToken,
     send: &impl Fn(ClaudeRequest) -> Result<ClaudeResponse, ProviderError>,
 ) -> Result<OAuthToken, AuthError> {
+    static ROTATION: Mutex<()> = Mutex::new(());
+    let _rotation = ROTATION.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(rotated) = load_rotated_token(&token, Utc::now().timestamp_millis()) {
+        return Ok(rotated);
+    }
+
     let refresh = serde_json::to_string(&token.refresh_token)
         .map_err(|_| ProviderError::new("TypeError: Could not encode the OAuth request"))?;
     let body = format!(
@@ -188,13 +203,18 @@ fn save_token(token: &OAuthToken) -> Result<(), AuthError> {
     };
     static WRITE: Mutex<()> = Mutex::new(());
     let _write = WRITE.lock().unwrap_or_else(|error| error.into_inner());
-    let input = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let mut data = match input {
-        Some(Value::Object(data)) => data,
-        None => serde_json::Map::new(),
-        _ => return Err(ProviderError::new("TypeError: Expected a credentials object").into()),
+    let mut data = match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(data)) => data,
+            Ok(_) => {
+                return Err(ProviderError::new("TypeError: Expected a credentials object").into());
+            }
+            Err(_) => {
+                return Err(ProviderError::new("JSONDecodeError: Invalid credentials JSON").into());
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(io_error(error)),
     };
     if !data.get(OAUTH).is_some_and(truthy) {
         data.insert(OAUTH.to_owned(), Value::Object(serde_json::Map::new()));
@@ -381,5 +401,31 @@ mod tests {
         let expected = expected.replace('\n', "\r\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn save_token_rejects_invalid_json_and_read_errors_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        let original = b"{invalid json";
+        fs::write(&path, original).unwrap();
+        let token = parse_token(TOKENS.as_bytes(), Some(path.clone())).unwrap();
+
+        let err = save_token(&token).unwrap_err();
+        assert!(matches!(err, AuthError::Other(_)));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let dir_as_file = dir.path().join("as_directory.json");
+        fs::create_dir(&dir_as_file).unwrap();
+        let dir_token = parse_token(TOKENS.as_bytes(), Some(dir_as_file.clone())).unwrap();
+        assert!(matches!(save_token(&dir_token), Err(AuthError::Other(_))));
+        assert!(dir_as_file.is_dir());
+
+        let missing = dir.path().join("fresh.json");
+        let missing_token = parse_token(TOKENS.as_bytes(), Some(missing.clone())).unwrap();
+        assert!(save_token(&missing_token).is_ok());
+        let written: Value = serde_json::from_slice(&fs::read(&missing).unwrap()).unwrap();
+        assert_eq!(written["claudeAiOauth"]["accessToken"], "fixture");
     }
 }

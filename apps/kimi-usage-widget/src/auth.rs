@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{DEFAULT_BASE_URL, DEFAULT_OAUTH_HOST, OAUTH_CLIENT_ID};
 use widget_common::utils::{ascii_json, home_dir};
@@ -175,7 +177,18 @@ fn json_string_ascii(value: &str) -> String {
 }
 
 pub fn load_token(settings: &KimiSettings) -> Result<OAuthToken, KimiError> {
-    let path = settings.token_path();
+    load_token_from_path(
+        settings.token_path(),
+        settings.usage_url(),
+        settings.token_url(),
+    )
+}
+
+fn load_token_from_path(
+    path: PathBuf,
+    usage_url: String,
+    token_url: String,
+) -> Result<OAuthToken, KimiError> {
     let contents = fs::read_to_string(&path)
         .map_err(|_| KimiError::Credential("Kimi Code credentials could not be read."))?;
     let payload: Value = serde_json::from_str(&contents)
@@ -201,11 +214,23 @@ pub fn load_token(settings: &KimiSettings) -> Result<OAuthToken, KimiError> {
         expires_at: number(object, "expires_at"),
         expires_in: number(object, "expires_in"),
         source_path: path,
-        usage_url: settings.usage_url(),
-        token_url: settings.token_url(),
+        usage_url,
+        token_url,
         scope: text(object, "scope", ""),
         token_type: text(object, "token_type", "Bearer"),
     })
+}
+
+fn load_rotated_token(token: &OAuthToken, now: i64) -> Option<OAuthToken> {
+    let disk_token = load_token_from_path(
+        token.source_path.clone(),
+        token.usage_url.clone(),
+        token.token_url.clone(),
+    )
+    .ok()?;
+    let changed = disk_token.access_token != token.access_token
+        || disk_token.refresh_token != token.refresh_token;
+    (changed && !disk_token.is_expired_at(now as f64)).then_some(disk_token)
 }
 
 fn number(payload: &Map<String, Value>, key: &str) -> i64 {
@@ -236,6 +261,13 @@ struct SavedToken<'a> {
     expires_in: i64,
 }
 
+fn temp_token_path(source_path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    source_path.with_extension(format!("{pid}.{seq}.tmp"))
+}
+
 pub fn save_token(token: &OAuthToken) -> Result<(), KimiError> {
     let payload = SavedToken {
         access_token: &token.access_token,
@@ -247,9 +279,14 @@ pub fn save_token(token: &OAuthToken) -> Result<(), KimiError> {
     };
     let mut contents = ascii_json(&serde_json::to_string_pretty(&payload).unwrap());
     contents.push('\n');
-    let temporary = token.source_path.with_extension("tmp");
-    fs::write(&temporary, contents).map_err(KimiError::Io)?;
-    fs::rename(temporary, &token.source_path).map_err(KimiError::Io)
+    let temporary = temp_token_path(&token.source_path);
+    if let Err(error) =
+        fs::write(&temporary, contents).and_then(|()| fs::rename(&temporary, &token.source_path))
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(KimiError::Io(error));
+    }
+    Ok(())
 }
 
 pub fn refresh_token_with<F>(
@@ -260,6 +297,13 @@ pub fn refresh_token_with<F>(
 where
     F: FnMut(&str, &[(&str, &str)], &[(&str, &str)], (u64, u64)) -> Result<Response, KimiError>,
 {
+    static ROTATION_LOCK: Mutex<()> = Mutex::new(());
+    let _rotation = ROTATION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(rotated) = load_rotated_token(token, now) {
+        return Ok(rotated);
+    }
     let form = [
         ("client_id", OAUTH_CLIENT_ID),
         ("grant_type", "refresh_token"),
@@ -279,21 +323,30 @@ where
         }
         return Err(KimiError::Transport);
     }
-    let access_token = payload.get("access_token").and_then(Value::as_str);
-    let refresh = payload.get("refresh_token").and_then(Value::as_str);
+    let access_token = payload
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let refresh = payload
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
     let expires_in = number(&payload, "expires_in");
-    if access_token.is_none_or(str::is_empty)
-        || refresh.is_none_or(str::is_empty)
-        || expires_in <= 0
-    {
+    let (Some(access_token), Some(refresh), Some(expires_at)) = (
+        access_token,
+        refresh,
+        (expires_in > 0)
+            .then(|| now.checked_add(expires_in))
+            .flatten(),
+    ) else {
         return Err(KimiError::Refresh(
             "Kimi Code returned an invalid refreshed session.",
         ));
-    }
+    };
     let refreshed = OAuthToken {
-        access_token: access_token.unwrap().to_string(),
-        refresh_token: refresh.unwrap().to_string(),
-        expires_at: now + expires_in,
+        access_token: access_token.to_string(),
+        refresh_token: refresh.to_string(),
+        expires_at,
         expires_in,
         source_path: token.source_path.clone(),
         usage_url: token.usage_url.clone(),
@@ -502,5 +555,99 @@ pub(crate) mod tests {
         assert!(token.is_expired_at(1001.0));
         token.expires_at = 0;
         assert!(!token.is_expired_at(f64::MAX));
+    }
+
+    #[test]
+    fn test_invalid_or_overflowing_refresh_preserves_saved_token() {
+        let directory = tempdir().unwrap();
+        let token = make_token(directory.path());
+        fs::create_dir(token.source_path.parent().unwrap()).unwrap();
+        let original = r#"{"access_token":"access","refresh_token":"refresh","expires_at":500}"#;
+        fs::write(&token.source_path, original).unwrap();
+
+        let cases = [
+            (
+                i64::MAX - 10,
+                r#"{"access_token":"new","refresh_token":"new-r","expires_in":100}"#,
+            ),
+            (
+                1000,
+                r#"{"access_token":"","refresh_token":"new-r","expires_in":3600}"#,
+            ),
+            (
+                1000,
+                r#"{"access_token":"new","refresh_token":"","expires_in":3600}"#,
+            ),
+            (
+                1000,
+                r#"{"access_token":"new","refresh_token":"new-r","expires_in":0}"#,
+            ),
+        ];
+
+        for (now, body) in cases {
+            let result = refresh_token_with(&token, now, |_, _, _, _| {
+                Ok(Response {
+                    status_code: 200,
+                    body: body.to_string(),
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(KimiError::Refresh(
+                    "Kimi Code returned an invalid refreshed session."
+                ))
+            ));
+            assert_eq!(fs::read_to_string(&token.source_path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn test_concurrent_refresh_rotates_once_and_reuses_saved_token() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let directory = tempdir().unwrap();
+        let mut stale = make_token(directory.path());
+        stale.expires_at = 500;
+        stale.expires_in = 3600;
+        fs::create_dir(stale.source_path.parent().unwrap()).unwrap();
+        save_token(&stale).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let token = stale.clone();
+                let barrier = Arc::clone(&barrier);
+                let post_calls = Arc::clone(&post_calls);
+                thread::spawn(move || {
+                    barrier.wait();
+                    refresh_token_with(&token, 1000, |_, _, _, _| {
+                        let call = post_calls.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(call, 0, "expected only one refresh POST");
+                        Ok(Response {
+                            status_code: 200,
+                            body: r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#.to_string(),
+                        })
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let refreshed = handle.join().unwrap();
+            assert_eq!(refreshed.access_token, "new-access");
+            assert_eq!(refreshed.refresh_token, "new-refresh");
+            assert_eq!(refreshed.expires_at, 4600);
+        }
+
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        let entries: Vec<_> = fs::read_dir(stale.source_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["kimi-code.json"]);
     }
 }

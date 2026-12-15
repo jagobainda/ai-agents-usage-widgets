@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, PipeWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -121,22 +121,28 @@ fn response_id(value: &Value) -> Option<u64> {
 
 fn read_messages(mut stream: impl BufRead, router: &Mutex<MessageRouter>) {
     let mut line = Vec::new();
-    while let Ok(bytes) = stream.fill_buf() {
-        if bytes.is_empty() {
-            break;
-        }
-        if let Some(end) = bytes.iter().position(|byte| matches!(byte, b'\r' | b'\n')) {
-            line.extend_from_slice(&bytes[..end]);
-            dispatch_line(&line, router);
-            line.clear();
-            stream.consume(end + 1);
-        } else {
-            line.extend_from_slice(bytes);
-            let consumed = bytes.len();
-            stream.consume(consumed);
+    loop {
+        match stream.fill_buf() {
+            Ok([]) => {
+                dispatch_line(&line, router);
+                break;
+            }
+            Ok(bytes) => {
+                if let Some(end) = bytes.iter().position(|byte| matches!(byte, b'\r' | b'\n')) {
+                    line.extend_from_slice(&bytes[..end]);
+                    dispatch_line(&line, router);
+                    line.clear();
+                    stream.consume(end + 1);
+                } else {
+                    line.extend_from_slice(bytes);
+                    let consumed = bytes.len();
+                    stream.consume(consumed);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
-    dispatch_line(&line, router);
     router.lock().unwrap().fail_all(EXITED);
 }
 
@@ -152,7 +158,7 @@ struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    params: Option<Value>,
+    params: Option<&'a Value>,
 }
 
 fn write_message(mut stream: impl Write, request: &Request<'_>) -> Result<(), AppServerError> {
@@ -164,6 +170,28 @@ fn write_message(mut stream: impl Write, request: &Request<'_>) -> Result<(), Ap
         .map_err(|_| LOST_CONNECTION)
 }
 
+fn spawn_reader(name: &str, task: Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name.into()).spawn(task)
+}
+
+fn shutdown_server(
+    process: HiddenProcess,
+    stdin: PipeWriter,
+    router: &SharedRouter,
+    readers: impl IntoIterator<Item = JoinHandle<()>>,
+) {
+    router.lock().unwrap().fail_all(STOPPED);
+    drop(stdin);
+    let _ = process.wait(Duration::from_millis(500));
+    process.terminate_tree();
+    let _ = process.wait(Duration::from_secs(2));
+    for reader in readers {
+        if wait(&reader, Duration::from_millis(500)).unwrap_or(false) {
+            let _ = reader.join();
+        }
+    }
+}
+
 struct Server {
     process: HiddenProcess,
     stdin: PipeWriter,
@@ -173,6 +201,17 @@ struct Server {
 
 impl Server {
     fn spawn(path: PathBuf, notifications: SyncSender<Value>) -> Result<Self, AppServerError> {
+        Self::spawn_with(path, notifications, spawn_reader)
+    }
+
+    fn spawn_with<F>(
+        path: PathBuf,
+        notifications: SyncSender<Value>,
+        mut spawn_thread: F,
+    ) -> Result<Self, AppServerError>
+    where
+        F: FnMut(&str, Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
+    {
         let (child_stdin, stdin) = io::pipe().map_err(|_| START_FAILED)?;
         let (process, stdout, mut stderr) =
             HiddenProcess::spawn(&path, &["app-server"], child_stdin, None).map_err(|error| {
@@ -183,16 +222,30 @@ impl Server {
             })?;
         let router = Arc::new(Mutex::new(MessageRouter::new(notifications)));
         let stdout_router = Arc::clone(&router);
-        let stdout_reader = thread::Builder::new()
-            .name("codex-app-server-stdout".into())
-            .spawn(move || read_messages(BufReader::new(stdout), &stdout_router))
-            .map_err(|_| START_FAILED)?;
-        let stderr_reader = thread::Builder::new()
-            .name("codex-app-server-stderr".into())
-            .spawn(move || {
+        let stdout_reader = match spawn_thread(
+            "codex-app-server-stdout",
+            Box::new(move || {
+                read_messages(BufReader::new(stdout), &stdout_router);
+            }),
+        ) {
+            Ok(reader) => reader,
+            Err(_) => {
+                shutdown_server(process, stdin, &router, []);
+                return Err(START_FAILED);
+            }
+        };
+        let stderr_reader = match spawn_thread(
+            "codex-app-server-stderr",
+            Box::new(move || {
                 let _ = io::copy(&mut stderr, &mut io::sink());
-            })
-            .map_err(|_| START_FAILED)?;
+            }),
+        ) {
+            Ok(reader) => reader,
+            Err(_) => {
+                shutdown_server(process, stdin, &router, [stdout_reader]);
+                return Err(START_FAILED);
+            }
+        };
         Ok(Self {
             process,
             stdin,
@@ -212,7 +265,7 @@ impl Server {
         &mut self,
         id: u64,
         method: &'static str,
-        params: Option<Value>,
+        params: Option<&Value>,
     ) -> Result<Receiver<Response>, AppServerError> {
         let response = self.router.lock().unwrap().register(id);
         if let Err(error) = self.send(&Request {
@@ -227,16 +280,7 @@ impl Server {
     }
 
     fn stop(self) {
-        self.router.lock().unwrap().fail_all(STOPPED);
-        drop(self.stdin);
-        let _ = self.process.wait(Duration::from_millis(500));
-        self.process.terminate_tree();
-        let _ = self.process.wait(Duration::from_secs(2));
-        for reader in self.readers {
-            if wait(&reader, Duration::from_millis(500)).unwrap_or(false) {
-                let _ = reader.join();
-            }
-        }
+        shutdown_server(self.process, self.stdin, &self.router, self.readers);
     }
 }
 
@@ -349,50 +393,64 @@ impl CodexAppServerClient {
         }
     }
 
-    fn start(&self, state: &mut State) -> Result<(), AppServerError> {
-        if state.closed {
-            return Err(AppServerError::Closed);
-        }
-        if state
-            .server
-            .as_ref()
-            .is_some_and(|server| server.process.is_running())
-        {
-            return Ok(());
-        }
-        if let Some(server) = state.server.take() {
+    fn stop_server(&self, take: impl FnOnce(&mut State) -> bool) {
+        let retired = {
+            let mut state = self.state.lock().unwrap();
+            take(&mut state).then(|| state.server.take()).flatten()
+        };
+        if let Some(server) = retired {
             server.stop();
         }
-        let executable = (self.resolve)().ok_or(AppServerError::NotFound)?;
-        let mut server = Server::spawn(executable, self.notifications.clone())?;
-        if let Err(error) = self.initialize(&mut server) {
-            server.stop();
-            return Err(error);
+    }
+
+    fn start(&self) -> Result<MutexGuard<'_, State>, AppServerError> {
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(AppServerError::Closed);
+            }
+            if state
+                .server
+                .as_ref()
+                .is_some_and(|server| server.process.is_running())
+            {
+                return Ok(state);
+            }
+            if let Some(server) = state.server.take() {
+                drop(state);
+                server.stop();
+                continue;
+            }
+            let executable = (self.resolve)().ok_or(AppServerError::NotFound)?;
+            let mut server = Server::spawn(executable, self.notifications.clone())?;
+            if let Err(error) = self.initialize(&mut server) {
+                drop(state);
+                server.stop();
+                return Err(error);
+            }
+            state.server = Some(server);
+            return Ok(state);
         }
-        state.server = Some(server);
-        Ok(())
     }
 
     fn initialize(&self, server: &mut Server) -> Result<(), AppServerError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let method = "initialize";
-        let response = server.begin_request(
-            id,
-            method,
-            Some(json!({
-                "clientInfo": {
-                    "name": CLIENT_NAME,
-                    "title": WIDGET_CONFIG.display_name,
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "capabilities": {},
-            })),
-        )?;
+        let init_params = json!({
+            "clientInfo": {
+                "name": CLIENT_NAME,
+                "title": WIDGET_CONFIG.display_name,
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {},
+        });
+        let response = server.begin_request(id, method, Some(&init_params))?;
         wait_for_result(response, &server.router, id, method, self.timeout)?;
+        let initialized_params = json!({});
         server.send(&Request {
             method: "initialized",
             id: None,
-            params: Some(json!({})),
+            params: Some(&initialized_params),
         })
     }
 
@@ -405,18 +463,15 @@ impl CodexAppServerClient {
         let retries = retries.unwrap_or(self.retries);
         for attempt in 0..=retries {
             let mut origin = None;
-            match self.request_once(method, params.clone(), &mut origin) {
+            match self.request_once(method, params.as_ref(), &mut origin) {
                 Err(error @ (AppServerError::Timeout(_) | AppServerError::Transport(_))) => {
                     if let Some(origin) = origin {
-                        let mut state = self.state.lock().unwrap();
-                        if state
-                            .server
-                            .as_ref()
-                            .is_some_and(|server| Arc::ptr_eq(&server.router, &origin))
-                            && let Some(server) = state.server.take()
-                        {
-                            server.stop();
-                        }
+                        self.stop_server(|state| {
+                            state
+                                .server
+                                .as_ref()
+                                .is_some_and(|server| Arc::ptr_eq(&server.router, &origin))
+                        });
                     }
                     if attempt == retries {
                         return Err(error);
@@ -432,11 +487,10 @@ impl CodexAppServerClient {
     fn request_once(
         &self,
         method: &'static str,
-        params: Option<Value>,
+        params: Option<&Value>,
         origin: &mut Option<SharedRouter>,
     ) -> Response {
-        let mut state = self.state.lock().unwrap();
-        self.start(&mut state)?;
+        let mut state = self.start()?;
         let server = state.server.as_mut().ok_or(NOT_RUNNING)?;
         let router = Arc::clone(&server.router);
         *origin = Some(Arc::clone(&router));
@@ -447,11 +501,10 @@ impl CodexAppServerClient {
     }
 
     pub fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        if let Some(server) = state.server.take() {
-            server.stop();
-        }
+        self.stop_server(|state| {
+            state.closed = true;
+            true
+        });
     }
 }
 
@@ -538,6 +591,99 @@ mod tests {
     }
 
     #[test]
+    fn read_messages_distinguishes_eof_from_read_error() {
+        struct ScriptedBufRead {
+            steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+            current: Vec<u8>,
+            offset: usize,
+        }
+
+        impl io::Read for ScriptedBufRead {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+
+        impl BufRead for ScriptedBufRead {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.offset < self.current.len() {
+                    return Ok(&self.current[self.offset..]);
+                }
+                match self.steps.pop_front() {
+                    Some(Ok(bytes)) => {
+                        self.current = bytes;
+                        self.offset = 0;
+                        Ok(&self.current)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(&[]),
+                }
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.offset += amt;
+            }
+        }
+
+        let (notifications, _) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+        let eof_router = Mutex::new(MessageRouter::new(notifications));
+        let eof_pending = eof_router.lock().unwrap().register(2);
+        let eof_response = eof_router.lock().unwrap().register(1);
+        read_messages(Cursor::new(br#"{"id":1,"result":"eof"}"#), &eof_router);
+        assert_eq!(eof_response.try_recv().unwrap().unwrap()["result"], "eof");
+        assert_eq!(eof_pending.try_recv().unwrap(), Err(EXITED));
+
+        let (notifications, _) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+        let err_router = Mutex::new(MessageRouter::new(notifications));
+        let ok_response = err_router.lock().unwrap().register(1);
+        let partial_response = err_router.lock().unwrap().register(2);
+        let stream = ScriptedBufRead {
+            steps: std::collections::VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(b"{\"id\":1,\"result\":\"ok\"}\n{\"id\":2,\"result\":\"partial\"}".to_vec()),
+                Err(io::Error::other("pipe failed")),
+            ]),
+            current: Vec::new(),
+            offset: 0,
+        };
+        read_messages(stream, &err_router);
+        assert_eq!(ok_response.try_recv().unwrap().unwrap()["result"], "ok");
+        assert_eq!(partial_response.try_recv().unwrap(), Err(EXITED));
+    }
+
+    #[test]
+    fn second_reader_spawn_failure_cleans_up_process_and_first_reader() {
+        use std::sync::atomic::AtomicBool;
+
+        let fake = FakeServer::new("normal");
+        let (notifications, _) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+        let first_reader_finished = Arc::new(AtomicBool::new(false));
+        let first_done = Arc::clone(&first_reader_finished);
+        let mut spawns = 0;
+
+        let result = Server::spawn_with(fake.launcher(), notifications, |name, task| {
+            spawns += 1;
+            if spawns == 1 {
+                let done = Arc::clone(&first_done);
+                spawn_reader(
+                    name,
+                    Box::new(move || {
+                        task();
+                        done.store(true, Ordering::SeqCst);
+                    }),
+                )
+            } else {
+                Err(io::Error::other("stderr reader spawn failed"))
+            }
+        });
+
+        assert!(matches!(result, Err(START_FAILED)));
+        assert_eq!(spawns, 2);
+        assert!(first_reader_finished.load(Ordering::SeqCst));
+        assert_eq!(fs::read_to_string(fake.marker()).unwrap(), "stdin closed");
+    }
+
+    #[test]
     fn missing_codex_executable_is_reported() {
         let client = CodexAppServerClient::with_options(
             Duration::from_millis(100),
@@ -585,7 +731,7 @@ mod tests {
             .unwrap()
             .parse::<u32>()
             .unwrap();
-        // SAFETY: The PID was recorded by this test's fake server.
+        // SAFETY: OpenProcess takes value arguments only; a null return is checked below before wrapping.
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if process.is_null() {
             assert_eq!(
@@ -593,7 +739,7 @@ mod tests {
                 Some(ERROR_INVALID_PARAMETER as i32)
             );
         } else {
-            // SAFETY: OpenProcess returned a new owned handle.
+            // SAFETY: OpenProcess returned a non-null, newly opened handle with exclusive ownership.
             let process = unsafe { OwnedHandle::from_raw_handle(process) };
             assert!(wait(&process, Duration::from_secs(1)).unwrap());
         }
@@ -628,8 +774,7 @@ mod tests {
         let fake = FakeServer::new("normal");
         let client = fake.client(Duration::from_secs(1), 0, Duration::ZERO, thread::sleep);
         let process = {
-            let mut state = client.state.lock().unwrap();
-            client.start(&mut state).unwrap();
+            let state = client.start().unwrap();
             let process = &state.server.as_ref().unwrap().process;
             assert!(process.is_running());
             std::os::windows::io::AsHandle::as_handle(process)
@@ -641,6 +786,56 @@ mod tests {
         assert!(wait(&process, Duration::ZERO).unwrap());
         assert_eq!(fs::read_to_string(fake.marker()).unwrap(), "stdin closed");
         client.close();
+    }
+
+    #[test]
+    fn close_does_not_wait_on_state_lock_while_retired_server_stops() {
+        let fake = FakeServer::new("normal");
+        let client =
+            Arc::new(fake.client(Duration::from_secs(1), 0, Duration::ZERO, thread::sleep));
+        let router = {
+            let state = client.start().unwrap();
+            Arc::clone(&state.server.as_ref().unwrap().router)
+        };
+
+        let router_guard = router.lock().unwrap();
+        let (retiring_tx, retiring_rx) = mpsc::channel();
+        let (retired_tx, retired_rx) = mpsc::channel();
+        let worker_client = Arc::clone(&client);
+        let worker_router = Arc::clone(&router);
+        let handle = thread::spawn(move || {
+            worker_client.stop_server(|state| {
+                let matches = state
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| Arc::ptr_eq(&server.router, &worker_router));
+                let _ = retiring_tx.send(());
+                matches
+            });
+            let _ = retired_tx.send(());
+        });
+
+        retiring_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let closer_client = Arc::clone(&client);
+        let closer = thread::spawn(move || {
+            closer_client.close();
+            let _ = closed_tx.send(());
+        });
+
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close blocked while retired server was stopping");
+        assert!(retired_rx.try_recv().is_err());
+
+        drop(router_guard);
+        closer.join().unwrap();
+        handle.join().unwrap();
+        assert!(matches!(
+            client.request("test/after-close", None, Some(0)),
+            Err(AppServerError::Closed)
+        ));
     }
 
     #[test]

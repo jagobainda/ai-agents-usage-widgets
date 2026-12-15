@@ -31,16 +31,23 @@ impl ClaudeProvider {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let token = match cached {
+        let initial = match cached {
             Some(token) => token,
             None => load()?,
         };
-        let (usage, token) = match api::fetch_usage(token, &send) {
+        let (usage, updated) = match api::fetch_usage(initial.clone(), &send) {
             Err(AuthError::RefreshRejected) => api::fetch_usage(load()?, &send)?,
             result => result?,
         };
-        *self.token.lock().unwrap_or_else(|error| error.into_inner()) = Some(token);
+        self.store_token(&initial, updated);
         Ok(usage)
+    }
+
+    fn store_token(&self, initial: &OAuthToken, updated: OAuthToken) {
+        let mut cache = self.token.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.as_ref().is_none_or(|current| current == initial) {
+            *cache = Some(updated);
+        }
     }
 }
 
@@ -231,7 +238,6 @@ mod tests {
         initial.assert_done();
         assert_eq!(reads.get(), 1);
 
-        write_credentials(&path, "updated", "rotated", 4_102_444_800_000);
         let retry = Script::new([
             Exchange::get("cached", StatusCode::UNAUTHORIZED, "{}"),
             Exchange::post(
@@ -242,7 +248,13 @@ mod tests {
             Exchange::get("updated", StatusCode::OK, CURRENT),
         ]);
         let usage = provider
-            .fetch_with(load, |request| retry.send(request))
+            .fetch_with(load, |request| {
+                let response = retry.send(request)?;
+                if response.status == StatusCode::BAD_REQUEST {
+                    write_credentials(&path, "updated", "rotated", 4_102_444_800_000);
+                }
+                Ok(response)
+            })
             .map_err(provider_error)
             .unwrap();
         assert_eq!(usage.primary().unwrap().key, "session");
@@ -314,5 +326,178 @@ mod tests {
             "HTTPError: 401 Client Error: Unauthorized for url: https://api.anthropic.com/api/oauth/usage"
         );
         script.assert_done();
+    }
+
+    #[test]
+    fn concurrent_refresh_rotates_once_and_reuses_the_rotated_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".claude/.credentials.json");
+        write_credentials(&path, "expired", "first-refresh", 0);
+        let credentials = Arc::new(credentials(dir.path()));
+        let provider = Arc::new(ClaudeProvider::new());
+        let load_barrier = Arc::new(Barrier::new(2));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let get_tokens = Arc::new(Mutex::new(Vec::new()));
+
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let provider = Arc::clone(&provider);
+                let credentials = Arc::clone(&credentials);
+                let load_barrier = Arc::clone(&load_barrier);
+                let post_calls = Arc::clone(&post_calls);
+                let get_tokens = Arc::clone(&get_tokens);
+                thread::spawn(move || {
+                    provider
+                        .fetch_with(
+                            || {
+                                let token = credentials
+                                    .load_with("tester", |_, _| panic!("unexpected keyring read"));
+                                load_barrier.wait();
+                                token
+                            },
+                            |request| {
+                                let http = request.as_http();
+                                if http.method() == Method::POST {
+                                    let count = post_calls.fetch_add(1, Ordering::SeqCst);
+                                    assert_eq!(count, 0, "expected a single refresh POST");
+                                    Ok(ClaudeResponse {
+                                        status: StatusCode::OK,
+                                        body: br#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}"#
+                                            .to_vec(),
+                                    })
+                                } else {
+                                    let auth = http.headers()["authorization"]
+                                        .to_str()
+                                        .unwrap()
+                                        .to_owned();
+                                    get_tokens.lock().unwrap().push(auth);
+                                    Ok(ClaudeResponse {
+                                        status: StatusCode::OK,
+                                        body: CURRENT.as_bytes().to_vec(),
+                                    })
+                                }
+                            },
+                        )
+                        .map_err(provider_error)
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            assert_eq!(handle.join().unwrap().primary().unwrap().key, "session");
+        }
+
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *get_tokens.lock().unwrap(),
+            vec!["Bearer rotated-access", "Bearer rotated-access"]
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["claudeAiOauth"]["accessToken"], "rotated-access");
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "rotated-refresh");
+    }
+
+    #[test]
+    fn stale_fetch_does_not_overwrite_a_newer_cached_token() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".claude/.credentials.json");
+        write_credentials(&path, "old-access", "old-refresh", 4_102_444_800_000);
+        let credentials = Arc::new(credentials(dir.path()));
+        let provider = Arc::new(ClaudeProvider::new());
+
+        let warmup = Script::new([Exchange::get("old-access", StatusCode::OK, CURRENT)]);
+        provider
+            .fetch_with(
+                || credentials.load_with("tester", |_, _| panic!("unexpected keyring read")),
+                |request| warmup.send(request),
+            )
+            .map_err(provider_error)
+            .unwrap();
+        warmup.assert_done();
+
+        let both_started = Arc::new(Barrier::new(2));
+        let (rotated_tx, rotated_rx) = mpsc::channel();
+
+        let p1 = Arc::clone(&provider);
+        let c1 = Arc::clone(&credentials);
+        let b1 = Arc::clone(&both_started);
+        let t1 = thread::spawn(move || {
+            p1.fetch_with(
+                || c1.load_with("tester", |_, _| panic!("unexpected keyring read")),
+                |request| {
+                    let http = request.as_http();
+                    if http.method() == Method::POST {
+                        Ok(ClaudeResponse {
+                            status: StatusCode::OK,
+                            body: br#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#
+                                .to_vec(),
+                        })
+                    } else if http.headers()["authorization"].to_str().unwrap()
+                        == "Bearer old-access"
+                    {
+                        b1.wait();
+                        Ok(ClaudeResponse {
+                            status: StatusCode::UNAUTHORIZED,
+                            body: b"{}".to_vec(),
+                        })
+                    } else {
+                        Ok(ClaudeResponse {
+                            status: StatusCode::OK,
+                            body: CURRENT.as_bytes().to_vec(),
+                        })
+                    }
+                },
+            )
+            .map_err(provider_error)
+            .unwrap();
+            rotated_tx.send(()).unwrap();
+        });
+
+        let p2 = Arc::clone(&provider);
+        let c2 = Arc::clone(&credentials);
+        let b2 = Arc::clone(&both_started);
+        let t2 = thread::spawn(move || {
+            p2.fetch_with(
+                || c2.load_with("tester", |_, _| panic!("unexpected keyring read")),
+                |request| {
+                    assert_eq!(
+                        request.as_http().headers()["authorization"]
+                            .to_str()
+                            .unwrap(),
+                        "Bearer old-access"
+                    );
+                    b2.wait();
+                    rotated_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(ClaudeResponse {
+                        status: StatusCode::OK,
+                        body: CURRENT.as_bytes().to_vec(),
+                    })
+                },
+            )
+            .map_err(provider_error)
+            .unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let follow_up = Script::new([Exchange::get("new-access", StatusCode::OK, CURRENT)]);
+        provider
+            .fetch_with(
+                || credentials.load_with("tester", |_, _| panic!("unexpected keyring read")),
+                |request| follow_up.send(request),
+            )
+            .map_err(provider_error)
+            .unwrap();
+        follow_up.assert_done();
     }
 }

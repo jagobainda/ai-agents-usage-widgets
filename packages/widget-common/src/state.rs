@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -73,6 +74,10 @@ fn format_usage_title(tooltip_name: &str, usage: &Usage) -> String {
     format_tray_title(tooltip_name, &summary, &footer)
 }
 
+fn format_error_title(tooltip_name: &str, message: &str) -> String {
+    truncate_title(&format!("{tooltip_name} – error\n{message}"))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub usage: Option<Usage>,
@@ -118,11 +123,19 @@ impl Event {
     }
 }
 
-#[derive(Default)]
-struct FetchState {
+struct StateData {
+    snapshot: Snapshot,
+    tray_title: String,
+    listeners: Vec<Listener>,
     in_flight: bool,
     started_at: Option<Instant>,
     seq: u64,
+    stopped: bool,
+}
+
+enum FetchOutcome {
+    Success { usage: Usage, title: String },
+    Error { message: String, title: String },
 }
 
 fn next_wait_and_backoff(
@@ -141,18 +154,18 @@ fn next_wait_and_backoff(
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 
+fn spawn_thread(name: String, task: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    thread::Builder::new().name(name).spawn(task).map(|_| ())
+}
+
 pub struct AppState {
     provider: Box<dyn UsageProvider>,
     config: &'static WidgetConfig,
-    inner: Mutex<Snapshot>,
-    tray_title: Mutex<String>,
+    data: Mutex<StateData>,
     refresh_event: Event,
     stop_event: Event,
     result_ready: Event,
-    listeners: Mutex<Vec<Listener>>,
-    fetch_state: Mutex<FetchState>,
     force_dispatch: AtomicBool,
-    closed: AtomicBool,
 }
 
 impl AppState {
@@ -161,15 +174,19 @@ impl AppState {
         Arc::new(Self {
             provider,
             config,
-            inner: Mutex::new(Snapshot::default()),
-            tray_title: Mutex::new(initial_title),
+            data: Mutex::new(StateData {
+                snapshot: Snapshot::default(),
+                tray_title: initial_title,
+                listeners: Vec::new(),
+                in_flight: false,
+                started_at: None,
+                seq: 0,
+                stopped: false,
+            }),
             refresh_event: Event::new(),
             stop_event: Event::new(),
             result_ready: Event::new(),
-            listeners: Mutex::new(Vec::new()),
-            fetch_state: Mutex::new(FetchState::default()),
             force_dispatch: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
         })
     }
 
@@ -178,11 +195,11 @@ impl AppState {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.inner.lock().unwrap().clone()
+        self.data.lock().unwrap().snapshot.clone()
     }
 
     pub fn tray_title(&self) -> String {
-        self.tray_title.lock().unwrap().clone()
+        self.data.lock().unwrap().tray_title.clone()
     }
 
     pub fn tray_icon(&self) -> RgbaImage {
@@ -197,12 +214,17 @@ impl AppState {
     }
 
     pub fn add_listener(&self, callback: impl Fn() + Send + Sync + 'static) {
-        self.listeners.lock().unwrap().push(Arc::new(callback));
+        let mut data = self.data.lock().unwrap();
+        if !data.stopped {
+            data.listeners.push(Arc::new(callback));
+        }
     }
 
-    fn notify(&self) {
-        let callbacks = self.listeners.lock().unwrap().clone();
+    fn notify_listeners(&self, callbacks: Vec<Listener>) {
         for callback in callbacks {
+            if self.stop_event.is_set() {
+                break;
+            }
             let _ = panic::catch_unwind(AssertUnwindSafe(|| callback()));
         }
     }
@@ -213,21 +235,41 @@ impl AppState {
     }
 
     pub fn stop(&self) {
+        let already_stopped = {
+            let mut data = self.data.lock().unwrap();
+            let prev = data.stopped;
+            data.stopped = true;
+            data.in_flight = false;
+            data.started_at = None;
+            data.seq += 1;
+            data.listeners.clear();
+            prev
+        };
         self.stop_event.set();
         self.result_ready.set();
         self.refresh_event.set();
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if already_stopped {
             return;
         }
         let _ = panic::catch_unwind(AssertUnwindSafe(|| self.provider.close()));
     }
 
     pub fn start(self: &Arc<Self>) {
+        self.start_with(spawn_thread);
+    }
+
+    fn start_with<F>(self: &Arc<Self>, spawn: F)
+    where
+        F: FnOnce(String, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    {
+        if self.stop_event.is_set() {
+            return;
+        }
         let state = Arc::clone(self);
         let name = format!("{}-scheduler", self.config.tray_name);
-        let _ = thread::Builder::new().name(name).spawn(move || {
-            state.worker_loop();
-        });
+        if spawn(name, Box::new(move || state.worker_loop())).is_err() {
+            self.publish_error("Could not start refresh scheduler.".to_string());
+        }
     }
 
     pub fn worker_loop(self: &Arc<Self>) {
@@ -235,8 +277,14 @@ impl AppState {
         while !self.stop_event.is_set() {
             let force = self.force_dispatch.swap(false, Ordering::AcqRel);
             self.result_ready.clear();
+            if self.stop_event.is_set() {
+                break;
+            }
             self.dispatch_fetch(force);
             self.result_ready.wait_timeout(RESULT_GRACE);
+            if self.stop_event.is_set() {
+                break;
+            }
 
             let (wait_duration, next_backoff) = next_wait_and_backoff(
                 self.snapshot().last_error.is_some(),
@@ -250,72 +298,106 @@ impl AppState {
         }
     }
 
+    fn commit_outcome(&self, sequence: Option<u64>, outcome: FetchOutcome) -> bool {
+        let callbacks = {
+            let mut data = self.data.lock().unwrap();
+            if data.stopped {
+                return false;
+            }
+            if let Some(seq) = sequence {
+                if seq != data.seq {
+                    return false;
+                }
+                data.in_flight = false;
+                data.started_at = None;
+            }
+            match outcome {
+                FetchOutcome::Success { usage, title } => {
+                    data.snapshot.usage = Some(usage);
+                    data.snapshot.last_error = None;
+                    data.tray_title = title;
+                }
+                FetchOutcome::Error { message, title } => {
+                    data.snapshot.last_error = Some(message);
+                    data.tray_title = title;
+                }
+            }
+            data.listeners.clone()
+        };
+        self.result_ready.set();
+        self.notify_listeners(callbacks);
+        true
+    }
+
+    #[cfg(test)]
     fn publish_success(&self, usage: Usage) {
         let title = format_usage_title(self.config.tooltip_name, &usage);
-        {
-            let mut snap = self.inner.lock().unwrap();
-            snap.usage = Some(usage);
-            snap.last_error = None;
-        }
-        *self.tray_title.lock().unwrap() = title;
-        self.result_ready.set();
-        self.notify();
+        self.commit_outcome(None, FetchOutcome::Success { usage, title });
     }
 
     fn publish_error(&self, message: String) {
-        let title = truncate_title(&format!("{} – error\n{message}", self.config.tooltip_name));
-        {
-            let mut snap = self.inner.lock().unwrap();
-            snap.last_error = Some(message);
+        let title = format_error_title(self.config.tooltip_name, &message);
+        self.commit_outcome(None, FetchOutcome::Error { message, title });
+    }
+
+    fn begin_fetch(&self, force: bool) -> Option<u64> {
+        let mut data = self.data.lock().unwrap();
+        if data.stopped {
+            return None;
         }
-        *self.tray_title.lock().unwrap() = title;
-        self.result_ready.set();
-        self.notify();
+        let now = Instant::now();
+        let in_flight = data.in_flight
+            && data
+                .started_at
+                .is_some_and(|started| now.duration_since(started) < FETCH_DEADLINE);
+        if in_flight && !force {
+            return None;
+        }
+        data.seq += 1;
+        data.in_flight = true;
+        data.started_at = Some(now);
+        Some(data.seq)
     }
 
     fn dispatch_fetch(self: &Arc<Self>, force: bool) {
-        let sequence = {
-            let mut fetch = self.fetch_state.lock().unwrap();
-            let now = Instant::now();
-            let in_flight = fetch.in_flight
-                && fetch
-                    .started_at
-                    .is_some_and(|started| now.duration_since(started) < FETCH_DEADLINE);
-            if in_flight && !force {
-                return;
-            }
-            fetch.seq += 1;
-            fetch.in_flight = true;
-            fetch.started_at = Some(now);
-            fetch.seq
+        self.dispatch_fetch_with(force, spawn_thread);
+    }
+
+    fn dispatch_fetch_with<F>(self: &Arc<Self>, force: bool, spawn: F)
+    where
+        F: FnOnce(String, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    {
+        let Some(sequence) = self.begin_fetch(force) else {
+            return;
         };
 
         let state = Arc::clone(self);
         let name = format!("{}-fetch-{sequence}", self.config.tray_name);
-        let _ = thread::Builder::new().name(name).spawn(move || {
-            state.run_fetch(sequence);
-        });
-    }
-
-    fn finish_in_flight(&self, sequence: u64) -> bool {
-        let mut fetch = self.fetch_state.lock().unwrap();
-        let is_latest = sequence == fetch.seq;
-        if is_latest {
-            fetch.in_flight = false;
+        if spawn(name, Box::new(move || state.run_fetch(sequence))).is_err() {
+            let message = "Could not start usage refresh.".to_string();
+            let title = format_error_title(self.config.tooltip_name, &message);
+            self.commit_outcome(Some(sequence), FetchOutcome::Error { message, title });
         }
-        is_latest
     }
 
     fn run_fetch(&self, sequence: u64) {
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| self.provider.fetch_usage()));
-        if !self.finish_in_flight(sequence) {
-            return;
-        }
-        match outcome {
-            Ok(Ok(usage)) => self.publish_success(usage),
-            Ok(Err(err)) => self.publish_error(err.to_string()),
-            Err(payload) => self.publish_error(format_panic_payload(payload)),
-        }
+        let outcome = match panic::catch_unwind(AssertUnwindSafe(|| self.provider.fetch_usage())) {
+            Ok(Ok(usage)) => {
+                let title = format_usage_title(self.config.tooltip_name, &usage);
+                FetchOutcome::Success { usage, title }
+            }
+            Ok(Err(err)) => {
+                let message = err.to_string();
+                let title = format_error_title(self.config.tooltip_name, &message);
+                FetchOutcome::Error { message, title }
+            }
+            Err(payload) => {
+                let message = format_panic_payload(payload);
+                let title = format_error_title(self.config.tooltip_name, &message);
+                FetchOutcome::Error { message, title }
+            }
+        };
+        self.commit_outcome(Some(sequence), outcome);
     }
 }
 
@@ -464,7 +546,7 @@ mod tests {
 
         let panic_state = AppState::new(Box::new(PanicProvider), &TEST_CONFIG);
         panic_state.publish_success(valid.clone());
-        panic_state.fetch_state.lock().unwrap().seq = 1;
+        panic_state.data.lock().unwrap().seq = 1;
         panic_state.run_fetch(1);
 
         let snap = panic_state.snapshot();
@@ -599,16 +681,20 @@ mod tests {
             let _ = notify_tx.send(());
         });
 
-        state.dispatch_fetch(false);
+        let first_seq = state.begin_fetch(false).unwrap();
+        assert_eq!(first_seq, 1);
+        let first_state = Arc::clone(&state);
+        let first_handle = thread::spawn(move || first_state.run_fetch(first_seq));
         slow_started_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
 
-        state.dispatch_fetch(false);
-        assert_eq!(state.fetch_state.lock().unwrap().seq, 1);
+        assert_eq!(state.begin_fetch(false), None);
+        assert_eq!(state.data.lock().unwrap().seq, 1);
 
-        state.dispatch_fetch(true);
-        assert_eq!(state.fetch_state.lock().unwrap().seq, 2);
+        let second_seq = state.begin_fetch(true).unwrap();
+        assert_eq!(second_seq, 2);
+        state.run_fetch(second_seq);
 
         notify_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
@@ -623,7 +709,8 @@ mod tests {
         );
 
         slow_release_tx.send(()).unwrap();
-        assert!(notify_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        first_handle.join().unwrap();
+        assert!(notify_rx.try_recv().is_err());
         assert_eq!(
             state
                 .snapshot()
@@ -634,6 +721,85 @@ mod tests {
                 .utilization,
             0.25
         );
+        assert!(state.tray_title().contains("5h: 25%"));
+    }
+
+    #[test]
+    fn late_fetch_does_not_publish_or_notify_after_stop() {
+        struct BlockedProvider {
+            started_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl UsageProvider for BlockedProvider {
+            fn fetch_usage(&self) -> Result<Usage, ProviderError> {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                Ok(Usage {
+                    limits: vec![sample_limit("k", "5h", 0.75)],
+                    fetched_at: Utc::now(),
+                    primary_key: Some("k".to_string()),
+                    details: Vec::new(),
+                })
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let notifications = Arc::new(AtomicUsize::new(0));
+
+        let state = AppState::new(
+            Box::new(BlockedProvider {
+                started_tx: Mutex::new(Some(started_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            }),
+            &TEST_CONFIG,
+        );
+        let notify_count = Arc::clone(&notifications);
+        state.add_listener(move || {
+            notify_count.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let seq = state.begin_fetch(false).unwrap();
+        let worker_state = Arc::clone(&state);
+        let worker = thread::spawn(move || worker_state.run_fetch(seq));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        state.stop();
+        assert_eq!(state.begin_fetch(true), None);
+
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        assert_eq!(state.snapshot().usage, None);
+        assert_eq!(state.snapshot().last_error, None);
+        assert_eq!(state.tray_title(), "Antigravity – loading…");
+    }
+
+    #[test]
+    fn listeners_run_outside_state_lock() {
+        let state = AppState::new(Box::new(NoopProvider), &TEST_CONFIG);
+        let (title_tx, title_rx) = mpsc::channel();
+        let state_for_listener = Arc::clone(&state);
+        state.add_listener(move || {
+            let _ = state_for_listener.snapshot();
+            let _ = state_for_listener.tray_icon();
+            let _ = title_tx.send(state_for_listener.tray_title());
+        });
+
+        let seq = state.begin_fetch(false).unwrap();
+        let worker_state = Arc::clone(&state);
+        let worker = thread::spawn(move || worker_state.run_fetch(seq));
+
+        let observed_title = title_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("listener deadlocked on state lock");
+        worker.join().unwrap();
+        assert!(observed_title.starts_with("Antigravity\n"));
     }
 
     #[test]
@@ -651,5 +817,75 @@ mod tests {
         let (wait, reset_backoff) = next_wait_and_backoff(false, backoff, interval);
         assert_eq!(wait, interval);
         assert_eq!(reset_backoff, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn scheduler_spawn_failure_publishes_error_instead_of_loading_forever() {
+        let state = AppState::new(Box::new(NoopProvider), &TEST_CONFIG);
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notified_clone = Arc::clone(&notified);
+        state.add_listener(move || {
+            notified_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        state.start_with(|_, _| Err(io::Error::other("spawn failed")));
+
+        let snap = state.snapshot();
+        assert!(snap.last_error.is_some());
+        assert!(state.tray_title().starts_with("Antigravity – error\n"));
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fetch_spawn_failure_reverts_in_flight_for_same_generation_only() {
+        let state = AppState::new(Box::new(NoopProvider), &TEST_CONFIG);
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notified_clone = Arc::clone(&notified);
+        state.add_listener(move || {
+            notified_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        state.dispatch_fetch_with(false, |_, _| Err(io::Error::other("spawn failed")));
+
+        {
+            let data = state.data.lock().unwrap();
+            assert!(!data.in_flight);
+            assert!(data.started_at.is_none());
+            assert!(data.snapshot.last_error.is_some());
+        }
+        assert!(state.result_ready.is_set());
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+
+        assert_eq!(state.begin_fetch(false), Some(2));
+        state.data.lock().unwrap().in_flight = false;
+
+        let state_for_closure = Arc::clone(&state);
+        state.dispatch_fetch_with(false, move |_, _| {
+            assert_eq!(state_for_closure.begin_fetch(true), Some(4));
+            Err(io::Error::other("stale spawn failed"))
+        });
+
+        let data = state.data.lock().unwrap();
+        assert_eq!(data.seq, 4);
+        assert!(data.in_flight);
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn worker_loop_exits_promptly_on_stop_during_wait() {
+        let state = AppState::new(Box::new(NoopProvider), &TEST_CONFIG);
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        state.add_listener(move || {
+            let _ = first_done_tx.send(());
+        });
+
+        let worker_state = Arc::clone(&state);
+        let handle = thread::spawn(move || worker_state.worker_loop());
+        first_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let stop_started = Instant::now();
+        state.stop();
+        handle.join().unwrap();
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
     }
 }
