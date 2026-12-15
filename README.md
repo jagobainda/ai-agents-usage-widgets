@@ -28,17 +28,22 @@ when the data was last updated.
 
 ## Download and install
 
+Installers and portable executables are published as assets of each
+[GitHub release](https://github.com/jagobainda/ai-agents-usage-widgets/releases).
+The links below download the signed installers of the latest version.
+
 | Widget | Information displayed | Installer |
 | --- | --- | --- |
-| **Claude Usage Widget** | Claude Code usage windows | [Download version 2.0.0](https://cdn.jagoba.dev/downloads/usage-widgets/ClaudeUsageWidget-Setup-2.0.0.exe) |
-| **Codex Usage Widget** | Account limits exposed by Codex CLI | [Download version 2.0.0](https://cdn.jagoba.dev/downloads/usage-widgets/CodexUsageWidget-Setup-2.0.0.exe) |
-| **OpenCode Usage Widget** | OpenCode Go five-hour, weekly, and monthly windows | [Download version 2.0.0](https://cdn.jagoba.dev/downloads/usage-widgets/OpenCodeUsageWidget-Setup-2.0.0.exe) |
-| **Kimi Usage Widget** | Kimi Code five-hour, weekly, and monthly windows | [Download version 2.0.0](https://cdn.jagoba.dev/downloads/usage-widgets/KimiUsageWidget-Setup-2.0.0.exe) |
-| **Antigravity Usage Widget** | Google Antigravity model group quotas exposed by `agy` | [Download version 2.0.0](https://cdn.jagoba.dev/downloads/usage-widgets/AntigravityUsageWidget-Setup-2.0.0.exe) |
+| **Claude Usage Widget** | Claude Code usage windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/ClaudeUsageWidget-Setup-2.0.1.exe) |
+| **Codex Usage Widget** | Account limits exposed by Codex CLI | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/CodexUsageWidget-Setup-2.0.1.exe) |
+| **OpenCode Usage Widget** | OpenCode Go five-hour, weekly, and monthly windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/OpenCodeUsageWidget-Setup-2.0.1.exe) |
+| **Kimi Usage Widget** | Kimi Code five-hour, weekly, and monthly windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/KimiUsageWidget-Setup-2.0.1.exe) |
+| **Antigravity Usage Widget** | Google Antigravity model group quotas exposed by `agy` | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/AntigravityUsageWidget-Setup-2.0.1.exe) |
 
 To install a widget:
 
-1. Download its installer.
+1. Download its installer, or the portable `.exe` from the release assets if
+   you prefer to run it without installing.
 2. Run the `.exe` file and follow the setup wizard.
 3. Enable **Start with Windows** if you want the widget to remain readily
    available.
@@ -139,8 +144,9 @@ or send prompts to any model.
 
 ## Update or uninstall
 
-To update a widget, download the latest version and run the installer over the
-existing installation. Windows startup settings and credentials managed by
+To update a widget, download the installer from the
+[latest release](https://github.com/jagobainda/ai-agents-usage-widgets/releases/latest)
+and run it over the existing installation. Windows startup settings and credentials managed by
 each tool remain separate.
 
 To uninstall a widget, open **Windows Settings → Apps → Installed apps**, find

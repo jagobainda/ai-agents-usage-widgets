@@ -29,3 +29,8 @@ Use [`build-release.ps1`](../scripts/build-release.ps1) with `-Installer`
 to package with Inno Setup and a numeric `-Version`. To sign artifacts, use
 `-Sign` with `-CertThumbprint` and set `-KeyInfoFile` if needed. These are
 optional release operations outside the CI gates.
+
+Distribute releases only through GitHub: attach the signed installers and
+portable executables from `releases/` to a GitHub release tagged
+`v<version>`, and point the
+[README download links](../README.md#download-and-install) at those assets.
