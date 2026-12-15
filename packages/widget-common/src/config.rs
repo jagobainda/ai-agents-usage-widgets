@@ -2,7 +2,6 @@ use std::time::Duration;
 
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Brand SVG and the fraction of the square canvas its fitted, centred box occupies.
 #[derive(Debug)]
 pub struct Logo {
     pub svg: &'static [u8],

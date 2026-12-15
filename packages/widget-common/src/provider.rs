@@ -2,7 +2,6 @@ use std::fmt;
 
 use crate::models::Usage;
 
-/// Error whose message is safe to show in the popup and the tray tooltip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderError(pub String);
 

@@ -136,7 +136,6 @@ fn bucket_remaining(bucket: &Map<String, Value>) -> Option<f64> {
     if let Some(value) = bucket.get("remaining_fraction") {
         return fraction(Some(value));
     }
-    // Protobuf JSON omits 0.0 float values when a bucket is exhausted.
     if bucket
         .get("reset_time")
         .and_then(Value::as_str)

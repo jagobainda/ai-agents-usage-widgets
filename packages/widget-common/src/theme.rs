@@ -19,7 +19,6 @@ pub const NEUTRAL: &str = "#7a818c";
 
 pub const FONT_FAMILY: &str = "Segoe UI";
 
-/// Tk font spec: size in points (1 pt = 96/72 px at 100 % scaling).
 #[derive(Clone, Copy, Debug)]
 pub struct Font {
     pub size_pt: f32,
@@ -59,7 +58,6 @@ pub fn status_color_hex(utilization: f64) -> &'static str {
     }
 }
 
-/// Parses `#rrggbb`; invalid input yields black.
 pub fn parse_hex(hex: &str) -> [u8; 3] {
     let channel = |i: usize| {
         hex.get(i..i + 2)

@@ -604,11 +604,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
 
-        // Non-forced dispatch while fetch #1 is still within deadline must be ignored.
         state.dispatch_fetch(false);
         assert_eq!(state.fetch_state.lock().unwrap().seq, 1);
 
-        // Forced dispatch launches fetch #2 and increments sequence to 2.
         state.dispatch_fetch(true);
         assert_eq!(state.fetch_state.lock().unwrap().seq, 2);
 
@@ -624,7 +622,6 @@ mod tests {
             0.25
         );
 
-        // Let stale fetch #1 finish; its result (0.90) must be discarded.
         slow_release_tx.send(()).unwrap();
         assert!(notify_rx.recv_timeout(Duration::from_millis(80)).is_err());
         assert_eq!(

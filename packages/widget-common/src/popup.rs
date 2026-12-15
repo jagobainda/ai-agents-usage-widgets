@@ -29,13 +29,11 @@ const BAR_WIDTH: f32 = WRAP_WIDTH - 28.0;
 const BAR_HEIGHT: f32 = 10.0;
 const CARD_PADX: f32 = 14.0;
 const CARD_PADY: f32 = 12.0;
-/// Tk label border (2 px) plus padding (1 px) on each side.
 const LABEL_INSET: f32 = 3.0;
 const OFFSCREEN: [f32; 2] = [9999.0, 9999.0];
 const TICK: Duration = Duration::from_secs(30);
 const BOLD: &str = "bold";
 
-/// Handle to the popup while it is open; shared with the tray shell.
 #[derive(Default)]
 pub struct PopupSlot {
     ctx: Mutex<Option<egui::Context>>,
@@ -63,7 +61,6 @@ impl PopupSlot {
     }
 }
 
-/// Opens the popup and blocks until it is closed. Always called from the same (UI) thread.
 pub fn run_popup(state: &Arc<AppState>, slot: &Arc<PopupSlot>) {
     if slot.is_open() {
         return;
@@ -120,7 +117,7 @@ impl eframe::App for Popup {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let config = self.state.config();
-        let content = Content::layout(ui.painter(), config, &self.state.snapshot());
+        let content = PopupBodyLayout::layout(ui.painter(), config, &self.state.snapshot());
         let size = vec2(
             content.width + 2.0 * (PAD + 1.0),
             content.height + TITLEBAR_HEIGHT + 2.0,
@@ -147,8 +144,6 @@ impl eframe::App for Popup {
 }
 
 impl Popup {
-    /// Sizes the window to its content off screen, then shows it at v1's spot; later
-    /// size changes keep the bottom edge in place.
     fn fit_window(&mut self, ctx: &egui::Context, size: Vec2) {
         let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
         let Some(inner) = inner else { return };
@@ -195,7 +190,7 @@ impl Popup {
         );
         ui.painter().galley(title_pos, title, Color32::PLACEHOLDER);
 
-        let (close, left) = hover_button(
+        let (close, left) = right_aligned_hover_button(
             ui,
             bar,
             bar.right(),
@@ -204,7 +199,7 @@ impl Popup {
             config.accent,
             config.accent_hover,
         );
-        let (refresh, refresh_left) = hover_button(
+        let (refresh, refresh_left) = right_aligned_hover_button(
             ui,
             bar,
             left,
@@ -246,8 +241,7 @@ impl Popup {
     }
 }
 
-/// Tk `HoverButton` packed to the right of `right`: returns whether it was pressed and its left edge.
-fn hover_button(
+fn right_aligned_hover_button(
     ui: &Ui,
     bar: Rect,
     right: f32,
@@ -274,8 +268,7 @@ fn hover_button(
     (pressed, rect.left())
 }
 
-/// Content below the title bar, measured like Tk's packer before painting.
-struct Content {
+struct PopupBodyLayout {
     items: Vec<Item>,
     width: f32,
     height: f32,
@@ -294,7 +287,7 @@ enum Item {
     },
 }
 
-impl Content {
+impl PopupBodyLayout {
     fn layout(painter: &Painter, config: &WidgetConfig, snapshot: &Snapshot) -> Self {
         let error = snapshot.last_error.as_deref().filter(|e| !e.is_empty());
         let label = |s: &str, font, fg, wrap, pady| Item::Label {
@@ -464,7 +457,6 @@ impl Item {
     }
 }
 
-/// Tk `RoundedProgress`: 320×10 pill track, fill at least as wide as it is tall when > 0.
 fn paint_bar(painter: &Painter, origin: Pos2, utilization: f64) {
     let radius = BAR_HEIGHT / 2.0;
     let track = Rect::from_min_size(origin, vec2(BAR_WIDTH, BAR_HEIGHT));
@@ -535,7 +527,6 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
-/// v1's spot (`screen - size - (20, 60)` on the primary monitor), in this window's points.
 fn home_position(ctx: &egui::Context, size: Vec2) -> Pos2 {
     let (screen_px, dpi) = unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);

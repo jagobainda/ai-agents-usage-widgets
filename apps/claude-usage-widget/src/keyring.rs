@@ -40,7 +40,7 @@ pub fn read(target: &str) -> io::Result<Option<Credential>> {
 
     let target = widget_common::utils::encode_wide(target);
     let mut credential = ptr::null_mut();
-    // CredReadW returns a single allocation owning its username and blob pointers.
+    // SAFETY: CredReadW returns a single allocation owning its username and blob pointers.
     unsafe {
         if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) == 0 {
             let error = io::Error::last_os_error();

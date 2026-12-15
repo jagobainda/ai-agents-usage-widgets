@@ -152,7 +152,6 @@ fn command_line(executable: &Path, args: &[&str]) -> io::Result<(Vec<u16>, Vec<u
         }
         arguments.push(u16::from(b'"'));
         for arg in args {
-            // Batch launchers receive only the fixed CLI arguments and fixture modes.
             if !arg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_/".contains(&b))

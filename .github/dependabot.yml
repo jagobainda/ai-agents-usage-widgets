@@ -10,7 +10,6 @@ updates:
         patterns:
           - "*"
 
-  # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

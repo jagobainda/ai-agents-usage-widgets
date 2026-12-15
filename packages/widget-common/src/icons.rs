@@ -14,7 +14,6 @@ pub const ICON_SIZE: u32 = 64;
 const FONT_FILES: [&str; 4] = ["segoeuib.ttf", "arialbd.ttf", "seguisb.ttf", "arial.ttf"];
 const FONT_FRACTIONS: [f64; 5] = [0.88, 0.75, 0.62, 0.50, 0.38];
 
-/// Straight (non-premultiplied) RGBA8 pixels, row-major.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RgbaImage {
     pub width: u32,
@@ -32,7 +31,6 @@ impl RgbaImage {
     }
 }
 
-/// Pillow `textbbox` metrics: pen origin at (0, 0), box includes the pen line.
 struct TextLayout {
     scale: PxScale,
     ascent: f32,
@@ -104,7 +102,6 @@ fn font() -> Option<&'static (FontVec, f32)> {
     .as_ref()
 }
 
-/// Rounded ink bounds stand in for FreeType's hinted, grid-fitted glyph boxes.
 fn layout(font: &FontVec, units_per_em: f32, text: &str, em: f32) -> TextLayout {
     let px_per_unit = em / units_per_em;
     let scale = PxScale::from(font.height_unscaled() * px_per_unit);
@@ -151,10 +148,8 @@ fn make_icon(text: &str, color: &str) -> RgbaImage {
         }
         text_layout = layout(font, *units_per_em, text, em);
     }
-    // FreeType snaps the pen to whole pixels rounding half up in its y-up space.
     let x = ((size - text_layout.width) / 2.0 - text_layout.left + 0.5).floor();
     let y = ((size - text_layout.height) / 2.0 - text_layout.top - 0.5).ceil();
-    // Pillow's text mask starts at int(y) of its ascender-anchored origin and crops what lies above.
     let origin_y = (size - text_layout.height) / 2.0 - text_layout.ascent - text_layout.top;
     let clip_top = (origin_y.trunc() + text_layout.ascent + text_layout.top) as i64;
     let [r, g, b] = theme::parse_hex(color);

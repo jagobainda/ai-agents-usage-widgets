@@ -1,10 +1,6 @@
-# Workspace de Cargo
-
 /Cargo.toml @jagobainda
 /Cargo.lock @jagobainda
 /apps/ @jagobainda
 /packages/ @jagobainda
-
-# GitHub Actions
 
 /.github/workflows/ @jagobainda

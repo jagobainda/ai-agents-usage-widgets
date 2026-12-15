@@ -5,7 +5,6 @@ use std::time::Duration;
 const ATTEMPTS: u32 = 16;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// Promotes this exe's tray icon once, on a background thread; every failure is ignored.
 pub fn spawn_promotion(app_name: &'static str) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -23,8 +22,7 @@ pub fn spawn_promotion(app_name: &'static str) {
 }
 
 trait Registry {
-    /// `(subkey, ExecutablePath)` of every `NotifyIconSettings` entry.
-    fn tray_entries(&self) -> io::Result<Vec<(String, String)>>;
+    fn tray_entry_keys_and_paths(&self) -> io::Result<Vec<(String, String)>>;
     fn known_folder(&self, id: u128) -> Option<String>;
     fn promote(&self, subkey: &str) -> io::Result<()>;
     fn marker(&self, app_name: &str) -> Option<String>;
@@ -45,15 +43,19 @@ fn promote(reg: &impl Registry, app_name: &str, exe: &str, mut wait: impl FnMut(
         if attempt > 0 {
             wait(RETRY_DELAY);
         }
-        if try_promote(reg, app_name, exe, &target) {
+        if promote_and_report_entry_found(reg, app_name, exe, &target) {
             return;
         }
     }
 }
 
-/// Returns `true` once the tray entry exists, whatever happens next.
-fn try_promote(reg: &impl Registry, app_name: &str, exe: &str, target: &str) -> bool {
-    let Ok(entries) = reg.tray_entries() else {
+fn promote_and_report_entry_found(
+    reg: &impl Registry,
+    app_name: &str,
+    exe: &str,
+    target: &str,
+) -> bool {
+    let Ok(entries) = reg.tray_entry_keys_and_paths() else {
         return false;
     };
     let keys: Vec<&String> = entries
@@ -120,7 +122,7 @@ mod windows {
     pub struct WindowsRegistry;
 
     impl super::Registry for WindowsRegistry {
-        fn tray_entries(&self) -> io::Result<Vec<(String, String)>> {
+        fn tray_entry_keys_and_paths(&self) -> io::Result<Vec<(String, String)>> {
             let root = Key::open(TRAY_KEY, KEY_READ)?;
             Ok(root
                 .subkeys()
@@ -320,7 +322,7 @@ mod tests {
     }
 
     impl Registry for FakeRegistry {
-        fn tray_entries(&self) -> io::Result<Vec<(String, String)>> {
+        fn tray_entry_keys_and_paths(&self) -> io::Result<Vec<(String, String)>> {
             if self.fail_entries {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }

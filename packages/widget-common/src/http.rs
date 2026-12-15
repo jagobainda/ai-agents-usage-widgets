@@ -8,8 +8,6 @@ use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::AgentScope;
 use ureq::{Agent, Body, RequestBuilder};
 
-/// Agent configuration that validates TLS against the Windows certificate store and
-/// returns 4xx/5xx responses instead of errors; callers add their own timeouts.
 pub fn agent_config() -> ConfigBuilder<AgentScope> {
     ureq::Agent::config_builder()
         .tls_config(

@@ -1,21 +1,16 @@
-# Rust
 target/
 
-# Environment variables
 .env
 *.env
 
-# IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# OS
 .DS_Store
 Thumbs.db
 
-# Release artifacts
 releases/
 build/
 dist/
