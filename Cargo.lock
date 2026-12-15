@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "antigravity-usage-widget"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde_json",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "claude-usage-widget"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde_json",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "codex-usage-widget"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1262,7 +1262,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kimi-usage-widget"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1764,7 +1764,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opencode-usage-widget"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde_json",
@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "widget-common"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ab_glyph",
  "chrono",

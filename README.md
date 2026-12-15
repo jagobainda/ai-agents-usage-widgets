@@ -183,7 +183,7 @@ installers. Run the following commands from the repository root:
 ```powershell
 cargo build --workspace --locked
 cargo run -p claude-usage-widget
-.\scripts\build-release.ps1 -App all -Version "2.0.0" -Installer
+.\scripts\build-release.ps1 -App all -Version "2.0.1" -Installer
 ```
 
 Cargo builds the executables in `target\debug\`. The release script writes

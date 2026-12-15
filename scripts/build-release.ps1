@@ -2,7 +2,7 @@
 .SYNOPSIS
     Builds one or all Windows usage widgets and optionally their installers.
 .EXAMPLE
-    .\scripts\build-release.ps1 -App all -Version "2.0.0" -Installer
+    .\scripts\build-release.ps1 -App all -Version "2.0.1" -Installer
 #>
 
 param(
@@ -11,7 +11,7 @@ param(
     [switch]$Sign,
     [string]$CertThumbprint = "",
     [string]$KeyInfoFile = "C:\Users\Jagoba\keyinfo.inf",
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.0.1",
     [switch]$Installer
 )
 
@@ -26,7 +26,7 @@ $SigntoolExe = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\sign
 if ($Version -ne "ci" -or $Installer) {
     if ($Version -notmatch '^[0-9]{1,5}(\.[0-9]{1,5}){1,3}\z' -or
         ($Version.Split('.') | Where-Object { [int]$_ -gt 65535 })) {
-        throw "Use a numeric version such as 2.0.0. The label 'ci' is available for portable builds."
+        throw "Use a numeric version such as 2.0.1. The label 'ci' is available for portable builds."
     }
 }
 
