@@ -57,7 +57,11 @@ pub fn error_icon() -> RgbaImage {
 
 pub fn render_logo(logo: &Logo, size: u32) -> RgbaImage {
     let mut image = RgbaImage::transparent(size);
-    let Ok(tree) = usvg::Tree::from_data(logo.svg, &usvg::Options::default()) else {
+    let Ok(tree) = usvg::Tree::from_data(
+        logo.svg,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    ) else {
         return image;
     };
     let Some(mut pixmap) = tiny_skia::Pixmap::new(size, size) else {
