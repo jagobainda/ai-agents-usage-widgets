@@ -8,6 +8,12 @@
   return shared [`Usage`](../packages/widget-common/src/models.rs) data or a
   user-facing `ProviderError`. Implement `close` when the provider owns a
   client that needs explicit shutdown.
+- Show exactly the limits each widget's
+  [usage endpoint](../docs/provider-integration.md) returns. Apply this rule
+  to every widget and every future change. Require no field or window. Show
+  unknown limits without a widget update. Show all returned limits and
+  [scroll the popup](../docs/windows-ui.md#popup-lifecycle-and-position) when
+  they do not fit.
 - Keep the Windows tray and event loop in `widget-common`'s
   [`app.rs`](../packages/widget-common/src/app.rs), the popup in
   [`popup.rs`](../packages/widget-common/src/popup.rs), and snapshots, refresh

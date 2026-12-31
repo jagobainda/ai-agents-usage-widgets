@@ -1,33 +1,46 @@
 use chrono::Utc;
 use serde_json::Value;
-use widget_common::utils::parse_iso_datetime;
+use widget_common::utils::{parse_iso_datetime, readable_limit_name};
 use widget_common::{Usage, UsageLimit};
 
 use crate::auth::{OAuthToken, refresh_token_with};
 use crate::error::KimiError;
 use widget_common::http::{Client, DEFAULT_TIMEOUTS, Response};
 
-const WINDOWS: [(&str, &str, &str); 3] = [
+const WINDOWS: [(&str, &str, &str); 4] = [
     ("limit_5h", "5-hour window", "5h"),
     ("limit_7d", "Weekly window", "7d"),
     ("limit_month_total", "Monthly window", "month"),
+    ("limit_month_code", "Monthly window · Code", "month code"),
 ];
 
 pub fn parse_usage_response(payload: &Value) -> Result<Usage, KimiError> {
-    let container = payload.get("usages").and_then(Value::as_object);
-    let mut limits = Vec::new();
-    if let Some(container) = container {
-        for (key, label, short_label) in WINDOWS {
-            let Some(window) = container.get(key).and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(utilization) = ratio(window.get("used_ratio")) else {
-                continue;
-            };
-            limits.push(UsageLimit {
+    let container = payload
+        .get("usages")
+        .and_then(Value::as_object)
+        .ok_or(KimiError::Payload(
+            "Kimi Code returned an incompatible usage response.",
+        ))?;
+    let known = WINDOWS.into_iter().filter_map(|(key, label, short_label)| {
+        let window = container.get(key)?;
+        Some((key, window, label.to_owned(), short_label.to_owned()))
+    });
+    let unknown = container.iter().filter_map(|(key, window)| {
+        if WINDOWS.iter().any(|(known, _, _)| known == key) {
+            return None;
+        }
+        let label = readable_limit_name(key.strip_prefix("limit_").unwrap_or(key))
+            .unwrap_or_else(|| "Usage window".into());
+        Some((key.as_str(), window, label.clone(), label))
+    });
+    let limits = known
+        .chain(unknown)
+        .filter_map(|(key, window, label, short_label)| {
+            let utilization = ratio(window.get("used_ratio"))?;
+            Some(UsageLimit {
                 key: format!("kimi:{key}"),
-                label: label.to_string(),
-                short_label: short_label.to_string(),
+                label,
+                short_label,
                 utilization,
                 resets_at: parse_iso_datetime(window.get("reset_time")),
                 severity: if utilization >= 1.0 {
@@ -35,16 +48,11 @@ pub fn parse_usage_response(payload: &Value) -> Result<Usage, KimiError> {
                 } else {
                     "normal"
                 }
-                .to_string(),
+                .into(),
                 is_active: true,
-            });
-        }
-    }
-    if limits.is_empty() {
-        return Err(KimiError::Payload(
-            "Kimi Code returned no usable usage windows.",
-        ));
-    }
+            })
+        })
+        .collect();
     Ok(Usage {
         limits,
         fetched_at: Utc::now(),
@@ -139,6 +147,7 @@ mod tests {
         let usage = parse_usage_response(&json!({
             "usages": {
                 "limit_month_total": {"used_ratio": 0.25, "reset_time": "2026-10-01T00:00:00Z"},
+                "limit_burstQuota": {"used_ratio": 0.3},
                 "limit_month_code": {"used_ratio": 0.1},
                 "limit_7d": {"used_ratio": 1.2, "reset_time": null},
                 "limit_5h": {"used_ratio": 0.125, "reset_time": "2026-09-22T16:00:00Z"}
@@ -148,12 +157,20 @@ mod tests {
         let keys: Vec<_> = usage.limits.iter().map(|item| item.key.as_str()).collect();
         assert_eq!(
             keys,
-            ["kimi:limit_5h", "kimi:limit_7d", "kimi:limit_month_total"]
+            [
+                "kimi:limit_5h",
+                "kimi:limit_7d",
+                "kimi:limit_month_total",
+                "kimi:limit_month_code",
+                "kimi:limit_burstQuota"
+            ]
         );
         assert_eq!(usage.primary().unwrap().utilization, 0.125);
         assert_eq!(usage.limits[1].utilization, 1.0);
         assert_eq!(usage.limits[1].severity, "reached");
         assert_eq!(usage.limits[2].utilization, 0.25);
+        assert_eq!(usage.limits[3].label, "Monthly window · Code");
+        assert_eq!(usage.limits[4].label, "Burst Quota");
         assert!(usage.details.is_empty());
         assert_eq!(
             usage.limits[0].resets_at.unwrap().to_rfc3339(),
@@ -169,17 +186,29 @@ mod tests {
         .unwrap();
         assert_eq!(usage.limits.len(), 1);
         assert_eq!(usage.primary().unwrap().utilization, 0.4);
-        for payload in [
-            Value::Null,
-            json!({}),
-            json!({"usages": {}}),
-            json!({"usages": {"limit_5h": {}}}),
-        ] {
+        for payload in [Value::Null, json!({}), json!({"usages": []})] {
             assert!(matches!(
                 parse_usage_response(&payload),
                 Err(KimiError::Payload(_))
             ));
         }
+    }
+
+    #[test]
+    fn parses_weekly_only_unknown_only_and_empty_usage() {
+        for (windows, label) in [
+            (json!({"limit_7d": {"used_ratio": 0.5}}), "Weekly window"),
+            (
+                json!({"limit_future-window": {"used_ratio": 0.5}}),
+                "Future Window",
+            ),
+        ] {
+            let usage = parse_usage_response(&json!({"usages": windows})).unwrap();
+            assert_eq!(usage.limits.len(), 1);
+            assert_eq!(usage.primary().unwrap().label, label);
+        }
+        let empty = parse_usage_response(&json!({"usages": {}})).unwrap();
+        assert!(empty.limits.is_empty());
     }
 
     #[test]

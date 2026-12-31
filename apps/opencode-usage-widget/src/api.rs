@@ -1,6 +1,6 @@
 use chrono::Utc;
 use serde_json::Value;
-use widget_common::utils::parse_iso_datetime;
+use widget_common::utils::{parse_iso_datetime, readable_limit_name};
 use widget_common::{Usage, UsageLimit};
 
 use crate::config::USAGE_URL;
@@ -14,20 +14,32 @@ const WINDOWS: [(&str, &str, &str); 3] = [
 ];
 
 pub fn parse_usage_response(payload: &Value) -> Result<Usage, OpenCodeError> {
-    let container = payload.get("usage").and_then(Value::as_object);
-    let mut limits = Vec::new();
-    if let Some(container) = container {
-        for (key, label, short_label) in WINDOWS {
-            let Some(window) = container.get(key).and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(utilization) = percentage(window.get("percent")) else {
-                continue;
-            };
-            limits.push(UsageLimit {
+    let container =
+        payload
+            .get("usage")
+            .and_then(Value::as_object)
+            .ok_or(OpenCodeError::Payload(
+                "OpenCode Go returned an incompatible usage response.",
+            ))?;
+    let known = WINDOWS.into_iter().filter_map(|(key, label, short_label)| {
+        let window = container.get(key)?;
+        Some((key, window, label.to_owned(), short_label.to_owned()))
+    });
+    let unknown = container.iter().filter_map(|(key, window)| {
+        if WINDOWS.iter().any(|(known, _, _)| known == key) {
+            return None;
+        }
+        let label = readable_limit_name(key).unwrap_or_else(|| "Usage window".into());
+        Some((key.as_str(), window, label.clone(), label))
+    });
+    let limits = known
+        .chain(unknown)
+        .filter_map(|(key, window, label, short_label)| {
+            let utilization = percentage(window.get("percent"))?;
+            Some(UsageLimit {
                 key: format!("opencode-go:{key}"),
-                label: label.to_string(),
-                short_label: short_label.to_string(),
+                label,
+                short_label,
                 utilization,
                 resets_at: parse_iso_datetime(window.get("resetsAt")),
                 severity: if window.get("status").and_then(Value::as_str) == Some("rate-limited") {
@@ -35,16 +47,11 @@ pub fn parse_usage_response(payload: &Value) -> Result<Usage, OpenCodeError> {
                 } else {
                     "normal"
                 }
-                .to_string(),
+                .into(),
                 is_active: true,
-            });
-        }
-    }
-    if limits.is_empty() {
-        return Err(OpenCodeError::Payload(
-            "OpenCode Go returned no usable usage windows.",
-        ));
-    }
+            })
+        })
+        .collect();
     Ok(Usage {
         limits,
         fetched_at: Utc::now(),
@@ -147,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn test_percentages_are_clamped_and_unknown_fields_ignored() {
+    fn test_percentages_are_clamped_and_unknown_windows_are_kept() {
         let usage = parse_usage_response(&json!({
             "usage": {
                 "rolling": {"percent": -3, "future": true},
@@ -159,22 +166,32 @@ mod tests {
         }))
         .unwrap();
         let values: Vec<_> = usage.limits.iter().map(|item| item.utilization).collect();
-        assert_eq!(values, [0.0, 1.0]);
+        assert_eq!(values, [0.0, 1.0, 0.5]);
+        assert_eq!(usage.limits[2].label, "Future Window");
     }
 
     #[test]
-    fn test_no_usable_windows_is_an_incompatible_payload() {
-        for payload in [
-            Value::Null,
-            json!({}),
-            json!({"usage": {}}),
-            json!({"usage": {"rolling": {"percent": true}}}),
-        ] {
+    fn test_missing_usage_is_an_incompatible_payload() {
+        for payload in [Value::Null, json!({}), json!({"usage": []})] {
             assert!(matches!(
                 parse_usage_response(&payload),
                 Err(OpenCodeError::Payload(_))
             ));
         }
+    }
+
+    #[test]
+    fn parses_weekly_only_unknown_only_and_empty_usage() {
+        for (windows, label) in [
+            (json!({"weekly": {"percent": 0.5}}), "Weekly window"),
+            (json!({"futureWindow": {"percent": 0.5}}), "Future Window"),
+        ] {
+            let usage = parse_usage_response(&json!({"usage": windows})).unwrap();
+            assert_eq!(usage.limits.len(), 1);
+            assert_eq!(usage.primary().unwrap().label, label);
+        }
+        let empty = parse_usage_response(&json!({"usage": {}})).unwrap();
+        assert!(empty.limits.is_empty());
     }
 
     #[test]

@@ -2,7 +2,7 @@ use serde_json::Value;
 use widget_common::{ProviderError, Usage, UsageProvider};
 
 use crate::cli::{AntigravityCLIClient, AntigravityCLIError};
-use crate::usage::{AntigravityUsageError, parse_usage_response};
+use crate::usage::parse_usage_response;
 
 pub trait CliClient: Send + Sync {
     fn fetch_usage_payload(&self) -> Result<Value, AntigravityCLIError>;
@@ -111,13 +111,8 @@ impl UsageProvider for AntigravityProvider {
             }
         })?;
 
-        parse_usage_response(&payload).map_err(|err| match err {
-            AntigravityUsageError::Payload(_) => {
-                ProviderError::new("Antigravity CLI returned an incompatible usage response.")
-            }
-            AntigravityUsageError::Empty(_) => {
-                ProviderError::new("Antigravity CLI returned no usage windows.")
-            }
+        parse_usage_response(&payload).map_err(|_| {
+            ProviderError::new("Antigravity CLI returned an incompatible usage response.")
         })
     }
 

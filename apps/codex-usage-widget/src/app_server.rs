@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Number, Value, json};
@@ -15,7 +15,7 @@ use crate::config::{CLIENT_NAME, REQUEST_RETRIES, REQUEST_TIMEOUT, RETRY_BACKOFF
 use crate::process::find_codex;
 use crate::value_text::display_value;
 use widget_common::process::{HiddenProcess, wait};
-use widget_common::utils::truthy;
+use widget_common::utils::{home_dir, truthy};
 
 const NOTIFICATION_CAPACITY: usize = 32;
 
@@ -346,6 +346,7 @@ fn rpc_error(error: &Value) -> AppServerError {
 #[derive(Default)]
 struct State {
     server: Option<Server>,
+    auth_modified: Option<SystemTime>,
     closed: bool,
 }
 
@@ -357,6 +358,7 @@ pub struct CodexAppServerClient {
     backoff: Duration,
     resolve: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     sleep: Box<dyn Fn(Duration) + Send + Sync>,
+    auth_path: PathBuf,
     notifications: SyncSender<Value>,
     _notification_receiver: Mutex<Receiver<Value>>,
 }
@@ -369,6 +371,10 @@ impl CodexAppServerClient {
             RETRY_BACKOFF,
             find_codex,
             thread::sleep,
+            std::env::var_os("CODEX_HOME")
+                .filter(|path| !path.is_empty())
+                .map_or_else(|| home_dir().join(".codex"), PathBuf::from)
+                .join("auth.json"),
         )
     }
 
@@ -378,6 +384,7 @@ impl CodexAppServerClient {
         backoff: Duration,
         resolve: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
         sleep: impl Fn(Duration) + Send + Sync + 'static,
+        auth_path: PathBuf,
     ) -> Self {
         let (notifications, receive) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
         Self {
@@ -388,6 +395,7 @@ impl CodexAppServerClient {
             backoff,
             resolve: Box::new(resolve),
             sleep: Box::new(sleep),
+            auth_path,
             notifications,
             _notification_receiver: Mutex::new(receive),
         }
@@ -409,10 +417,16 @@ impl CodexAppServerClient {
             if state.closed {
                 return Err(AppServerError::Closed);
             }
-            if state
-                .server
-                .as_ref()
-                .is_some_and(|server| server.process.is_running())
+            let auth_modified = self
+                .auth_path
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            if state.auth_modified == auth_modified
+                && state
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| server.process.is_running())
             {
                 return Ok(state);
             }
@@ -429,6 +443,7 @@ impl CodexAppServerClient {
                 return Err(error);
             }
             state.server = Some(server);
+            state.auth_modified = auth_modified;
             return Ok(state);
         }
     }
@@ -459,29 +474,50 @@ impl CodexAppServerClient {
         method: &'static str,
         params: Option<Value>,
         retries: Option<u32>,
+        restarted: &mut bool,
     ) -> Response {
         let retries = retries.unwrap_or(self.retries);
-        for attempt in 0..=retries {
+        let mut attempt = 0;
+        let mut stale_retry = false;
+        loop {
             let mut origin = None;
-            match self.request_once(method, params.as_ref(), &mut origin) {
-                Err(error @ (AppServerError::Timeout(_) | AppServerError::Transport(_))) => {
-                    if let Some(origin) = origin {
-                        self.stop_server(|state| {
-                            state
-                                .server
-                                .as_ref()
-                                .is_some_and(|server| Arc::ptr_eq(&server.router, &origin))
-                        });
+            let error = match self.request_once(method, params.as_ref(), &mut origin) {
+                Ok(result) => return Ok(result),
+                Err(error) => error,
+            };
+            let stale = matches!(
+                error,
+                AppServerError::Rpc { sign_in: true, .. }
+                    | AppServerError::Rpc {
+                        unsupported: true,
+                        ..
                     }
-                    if attempt == retries {
-                        return Err(error);
-                    }
-                    (self.sleep)(self.backoff.saturating_mul(2_u32.saturating_pow(attempt)));
-                }
-                result => return result,
+            );
+            let disconnected = matches!(
+                error,
+                AppServerError::Timeout(_) | AppServerError::Transport(_)
+            );
+            if (stale || disconnected)
+                && let Some(origin) = origin
+            {
+                self.stop_server(|state| {
+                    state
+                        .server
+                        .as_ref()
+                        .is_some_and(|server| Arc::ptr_eq(&server.router, &origin))
+                });
             }
+            if stale && !*restarted {
+                *restarted = true;
+                stale_retry = true;
+                continue;
+            }
+            if stale_retry || !disconnected || attempt == retries {
+                return Err(error);
+            }
+            (self.sleep)(self.backoff.saturating_mul(2_u32.saturating_pow(attempt)));
+            attempt += 1;
         }
-        unreachable!("there is always an initial attempt")
     }
 
     fn request_once(
@@ -691,9 +727,10 @@ mod tests {
             Duration::ZERO,
             || None,
             thread::sleep,
+            tempfile::tempdir().unwrap().path().join("auth.json"),
         );
         assert!(matches!(
-            client.request("account/rateLimits/read", None, None),
+            client.request("account/rateLimits/read", None, None, &mut false),
             Err(AppServerError::NotFound)
         ));
         client.close();
@@ -703,7 +740,7 @@ mod tests {
     fn notification_can_arrive_before_response() {
         let fake = FakeServer::new("interleave");
         let client = fake.client(Duration::from_secs(1), 0, Duration::ZERO, thread::sleep);
-        let response = client.request("test/read", None, None).unwrap();
+        let response = client.request("test/read", None, None, &mut false).unwrap();
         assert!(response.get("ok").unwrap().as_bool().unwrap());
         let notification = client
             ._notification_receiver
@@ -723,7 +760,7 @@ mod tests {
         let fake = FakeServer::new("hang");
         let client = fake.client(Duration::from_millis(200), 0, Duration::ZERO, thread::sleep);
         assert!(matches!(
-            client.request("test/hang", None, None),
+            client.request("test/hang", None, None, &mut false),
             Err(AppServerError::Timeout("test/hang"))
         ));
         assert!(client.state.lock().unwrap().server.is_none());
@@ -731,6 +768,11 @@ mod tests {
             .unwrap()
             .parse::<u32>()
             .unwrap();
+        assert_process_exited(pid);
+        client.close();
+    }
+
+    fn assert_process_exited(pid: u32) {
         // SAFETY: OpenProcess takes value arguments only; a null return is checked below before wrapping.
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if process.is_null() {
@@ -743,7 +785,6 @@ mod tests {
             let process = unsafe { OwnedHandle::from_raw_handle(process) };
             assert!(wait(&process, Duration::from_secs(1)).unwrap());
         }
-        client.close();
     }
 
     #[test]
@@ -759,7 +800,9 @@ mod tests {
                 recorded_sleeps.lock().unwrap().push(delay);
             },
         );
-        let response = client.request("test/restart", None, None).unwrap();
+        let response = client
+            .request("test/restart", None, None, &mut false)
+            .unwrap();
         assert!(response.get("restarted").unwrap().as_bool().unwrap());
         assert_eq!(
             fs::read_to_string(fake.marker()).unwrap(),
@@ -833,31 +876,112 @@ mod tests {
         closer.join().unwrap();
         handle.join().unwrap();
         assert!(matches!(
-            client.request("test/after-close", None, Some(0)),
+            client.request("test/after-close", None, Some(0), &mut false),
             Err(AppServerError::Closed)
         ));
     }
 
     #[test]
     fn provider_checks_account_without_refreshing_when_no_windows_are_available() {
-        for (mode, expected) in [
-            (
-                "unsigned",
-                "Codex is not signed in. Run 'codex login' and try again.",
-            ),
-            ("signed", "Codex App Server returned no usage windows."),
-            ("account_rpc", "Codex App Server returned no usage windows."),
+        for mode in [
+            "unsigned",
+            "signed",
+            "account_rpc",
+            "account_rpc_other",
+            "account_timeout",
+            "account_transport",
         ] {
             let fake = FakeServer::new(mode);
             let provider = CodexProvider::with_client(fake.client(
-                Duration::from_secs(1),
+                Duration::from_secs(3),
                 0,
                 Duration::ZERO,
                 thread::sleep,
             ));
-            assert_eq!(provider.fetch_usage().unwrap_err().to_string(), expected);
+            match mode {
+                "unsigned" => assert!(
+                    provider
+                        .fetch_usage()
+                        .unwrap_err()
+                        .0
+                        .contains("not signed in")
+                ),
+                "account_timeout" => {
+                    assert!(provider.fetch_usage().unwrap_err().0.contains("timed out"))
+                }
+                "account_transport" => assert!(
+                    provider
+                        .fetch_usage()
+                        .unwrap_err()
+                        .0
+                        .contains("stopped unexpectedly")
+                ),
+                _ => {
+                    let usage = provider.fetch_usage().unwrap();
+                    assert!(usage.limits.is_empty());
+                    assert_eq!(usage.details, ["Plan · Plus"]);
+                }
+            }
             provider.close();
+            if mode == "account_rpc" {
+                for pid in fake.assert_launches(2) {
+                    assert_process_exited(pid);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn provider_restarts_stale_servers_once_per_refresh() {
+        for (mode, retries) in [
+            ("sign_in_once", 0),
+            ("unsupported_once", 0),
+            ("sign_in_always", REQUEST_RETRIES),
+            ("shared_budget", REQUEST_RETRIES),
+        ] {
+            let fake = FakeServer::new(mode);
+            let provider = CodexProvider::with_client(fake.client(
+                Duration::from_secs(3),
+                retries,
+                Duration::ZERO,
+                |_| panic!("unexpected transport retry"),
+            ));
+            let result = provider.fetch_usage();
+            if mode.ends_with("_once") {
+                assert_eq!(result.unwrap().primary().unwrap().label, "7-day window");
+                provider.close();
+            } else {
+                assert!(result.unwrap_err().0.contains("not signed in"));
+            }
+            let pids = fake.assert_launches(2);
+            for pid in pids {
+                assert_process_exited(pid);
+            }
+        }
+    }
+
+    #[test]
+    fn replaces_server_when_auth_file_metadata_changes() {
+        let fake = FakeServer::new("auth_change");
+        let client = fake.client(Duration::from_secs(3), 0, Duration::ZERO, thread::sleep);
+        let auth_path = &client.auth_path;
+        fs::write(auth_path, "").unwrap();
+        let initial_modified = fs::metadata(auth_path).unwrap().modified().unwrap();
+        let first = client.request("test/read", None, None, &mut false).unwrap();
+        let same = client.request("test/read", None, None, &mut false).unwrap();
+        assert_eq!(first, same);
+        fs::File::options()
+            .write(true)
+            .open(auth_path)
+            .unwrap()
+            .set_modified(initial_modified + Duration::from_secs(2))
+            .unwrap();
+        let second = client.request("test/read", None, None, &mut false).unwrap();
+        assert_ne!(first, second);
+        let pids = fake.assert_launches(2);
+        assert_process_exited(pids[0]);
+        client.close();
+        assert_process_exited(pids[1]);
     }
 
     struct FakeServer {
@@ -889,6 +1013,16 @@ mod tests {
             self.directory.path().join("marker")
         }
 
+        fn assert_launches(&self, count: usize) -> Vec<u32> {
+            let pids: Vec<_> = fs::read_to_string(self.marker())
+                .unwrap()
+                .lines()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+            assert_eq!(pids.len(), count);
+            pids
+        }
+
         fn client(
             &self,
             timeout: Duration,
@@ -903,6 +1037,7 @@ mod tests {
                 backoff,
                 move || Some(launcher.clone()),
                 sleep,
+                self.directory.path().join("auth.json"),
             )
         }
     }
@@ -915,6 +1050,23 @@ mod tests {
         let marker = Path::new(&marker);
         println!();
         let mut responses = io::stdout().lock();
+        let started_before = marker.exists();
+        if matches!(
+            mode.as_str(),
+            "account_rpc"
+                | "sign_in_once"
+                | "unsupported_once"
+                | "sign_in_always"
+                | "shared_budget"
+                | "auth_change"
+        ) {
+            let mut launches = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(marker)
+                .unwrap();
+            writeln!(launches, "{}", std::process::id()).unwrap();
+        }
         let mut id = None;
         let mut initialized = false;
         for raw in io::stdin().lock().lines() {
@@ -938,12 +1090,11 @@ mod tests {
                     if mode == "hang" {
                         fs::write(marker, std::process::id().to_string()).unwrap();
                     }
-                    let expected_id = if mode == "restart" && marker.exists() {
-                        3
-                    } else {
-                        1
-                    };
-                    assert_eq!(request_id, Some(expected_id));
+                    if !started_before {
+                        assert_eq!(request_id, Some(1));
+                    } else if mode == "restart" {
+                        assert_eq!(request_id, Some(3));
+                    }
                     id = request_id;
                     json!({"userAgent": "test"})
                 }
@@ -977,25 +1128,61 @@ mod tests {
                             std::process::exit(7);
                         }
                         "restart" => json!({"restarted": true}),
-                        "unsigned" | "signed" | "account_rpc" => {
-                            if method == "account/rateLimits/read" {
+                        "auth_change" => json!({"pid": std::process::id()}),
+                        "unsigned" | "signed" | "account_rpc" | "account_rpc_other"
+                        | "account_timeout" | "account_transport" | "shared_budget"
+                        | "sign_in_once" | "unsupported_once" | "sign_in_always" => {
+                            let rate_limits = method == "account/rateLimits/read";
+                            if rate_limits {
                                 assert!(request.get("params").is_none());
-                                json!({})
                             } else {
                                 assert_eq!(method, "account/read");
                                 assert_eq!(request["params"], json!({"refreshToken": false}));
-                                if mode == "account_rpc" {
-                                    writeln!(responses, "{}", json!({
-                                        "id": request_id,
-                                        "error": {"code": -32601, "message": "Method not found"},
-                                    })).unwrap();
-                                    responses.flush().unwrap();
+                                if mode == "account_timeout" {
+                                    thread::sleep(Duration::from_secs(10));
                                     continue;
                                 }
-                                let account = if mode == "signed" {
-                                    json!({})
-                                } else {
+                                if mode == "account_transport" {
+                                    std::process::exit(7);
+                                }
+                            }
+                            let error = match mode.as_str() {
+                                "sign_in_always" => Some((-32600, "Sign in required")),
+                                "shared_budget" if !started_before || !rate_limits => {
+                                    Some((-32600, "Sign in required"))
+                                }
+                                "sign_in_once" if !started_before => {
+                                    Some((-32600, "Sign in required"))
+                                }
+                                "unsupported_once" if !started_before => {
+                                    Some((-32601, "Method not found"))
+                                }
+                                "account_rpc" if !rate_limits => Some((-32601, "Method not found")),
+                                "account_rpc_other" if !rate_limits => {
+                                    Some((-32600, "Invalid request"))
+                                }
+                                _ => None,
+                            };
+                            if let Some((code, message)) = error {
+                                writeln!(responses, "{}", json!({
+                                    "id": request_id, "error": {"code": code, "message": message}
+                                })).unwrap();
+                                responses.flush().unwrap();
+                                continue;
+                            }
+                            if rate_limits {
+                                match mode.as_str() {
+                                    "sign_in_once" | "unsupported_once" => serde_json::from_str(
+                                        include_str!("../tests/fixtures/prolite.json"),
+                                    )
+                                    .unwrap(),
+                                    _ => json!({"rateLimits": {"planType": "plus"}}),
+                                }
+                            } else {
+                                let account = if mode == "unsigned" {
                                     Value::Null
+                                } else {
+                                    json!({})
                                 };
                                 json!({"requiresOpenaiAuth": true, "account": account})
                             }

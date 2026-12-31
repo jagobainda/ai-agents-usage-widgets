@@ -5,17 +5,21 @@ use std::time::Duration;
 use chrono::Local;
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Galley,
-    Id, Key, Painter, PointerButton, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportBuilder, ViewportCommand, emath::GuiRounding, pos2, vec2,
+    Id, Key, Painter, PointerButton, Pos2, Rect, ScrollArea, Sense, TextureHandle, TextureOptions,
+    Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand, emath::GuiRounding, pos2, vec2,
 };
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
+};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use winit::platform::windows::{CornerPreference, WindowExtWindows};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::config::WidgetConfig;
 use crate::icons;
+use crate::models::NO_LIMITS;
 use crate::state::{AppState, Snapshot};
 use crate::theme::{self, Font};
 use crate::utils::{format_until, round_percent};
@@ -114,15 +118,16 @@ impl eframe::App for Popup {
         color(theme::BG).to_normalized_gamma_f32()
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let config = self.state.config();
-        let content = PopupBodyLayout::layout(ui.painter(), config, &self.state.snapshot());
-        let size = vec2(
-            content.width + 2.0 * (PAD + 1.0),
-            content.height + TITLEBAR_HEIGHT + 2.0,
-        );
-        self.fit_window(&ctx, size.ceil());
+        let monitor = monitor_layout(frame, self.placed);
+        let scale = ctx.pixels_per_point();
+        let available = monitor.available_size(scale, self.placed);
+        let content =
+            PopupBodyLayout::layout(ui.painter(), config, &self.state.snapshot(), available.x);
+        let size = window_size(vec2(content.width, content.height), available);
+        self.fit_window(&ctx, size, monitor);
 
         let window = ui.max_rect();
         ui.painter().rect_filled(window, 0, color(config.accent));
@@ -130,11 +135,18 @@ impl eframe::App for Popup {
         ui.painter().rect_filled(body, 0, color(theme::BG));
         let bar = Rect::from_min_size(body.min, vec2(body.width(), TITLEBAR_HEIGHT));
         self.titlebar(ui, bar, config);
-        content.paint(
-            ui.painter(),
-            pos2(body.left() + PAD, bar.bottom() + 8.0),
-            body.width() - 2.0 * PAD,
-        );
+        let view = Rect::from_min_max(pos2(body.left(), bar.bottom()), body.max);
+        if view.height() > 0.0 {
+            if content.height > view.height() {
+                content.paint_scrolled(ui, view);
+            } else {
+                content.paint(
+                    ui.painter(),
+                    pos2(view.left() + PAD, view.top() + 8.0),
+                    view.width() - 2.0 * PAD,
+                );
+            }
+        }
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -144,23 +156,29 @@ impl eframe::App for Popup {
 }
 
 impl Popup {
-    fn fit_window(&mut self, ctx: &egui::Context, size: Vec2) {
+    fn fit_window(&mut self, ctx: &egui::Context, size: Vec2, monitor: MonitorLayout) {
         let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
         let Some(inner) = inner else { return };
-        if (inner.size() - size).abs().max_elem() >= 1.0 {
+        let scale = ctx.pixels_per_point();
+        if needs_resize(inner.size(), size, scale) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             if self.placed
                 && let Some(outer) = outer
             {
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                    outer.left(),
-                    outer.bottom() - size.y,
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(resize_position(
+                    outer,
+                    size,
+                    scale,
+                    monitor.work,
                 )));
             }
         } else if !self.placed {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(home_position(ctx, size)));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
+                monitor.home_position(size) / scale,
+            ));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             self.placed = true;
+            ctx.request_repaint();
         }
     }
 
@@ -188,7 +206,6 @@ impl Popup {
             logo.right() + 8.0 + LABEL_INSET,
             bar.center().y - title.size().y / 2.0,
         );
-        ui.painter().galley(title_pos, title, Color32::PLACEHOLDER);
 
         let (close, left) = right_aligned_hover_button(
             ui,
@@ -209,6 +226,9 @@ impl Popup {
             theme::BTN_BG_HOV,
         );
         let drag_area = Rect::from_min_max(bar.min, pos2(refresh_left, bar.bottom()));
+        ui.painter()
+            .with_clip_rect(drag_area)
+            .galley(title_pos, title, Color32::PLACEHOLDER);
         if ui
             .interact(drag_area, Id::unique("titlebar"), Sense::drag())
             .drag_started_by(PointerButton::Primary)
@@ -282,16 +302,26 @@ enum Item {
     Card {
         label: Arc<Galley>,
         percent: Arc<Galley>,
-        reset: Arc<Galley>,
+        reset: Option<Arc<Galley>>,
         utilization: f64,
     },
 }
 
 impl PopupBodyLayout {
-    fn layout(painter: &Painter, config: &WidgetConfig, snapshot: &Snapshot) -> Self {
+    fn layout(
+        painter: &Painter,
+        config: &WidgetConfig,
+        snapshot: &Snapshot,
+        max_width: f32,
+    ) -> Self {
         let error = snapshot.last_error.as_deref().filter(|e| !e.is_empty());
-        let label = |s: &str, font, fg, wrap, pady| Item::Label {
-            galley: text(painter, s, font, fg, wrap),
+        let max_width = (max_width - 2.0 * (PAD + 1.0)).max(1.0);
+        let max_text = max_width - 2.0 * LABEL_INSET;
+        let label = |s: &str, font, fg, wrap: Option<f32>, pady| Item::Label {
+            galley: match wrap {
+                Some(wrap) => text(painter, s, font, fg, Some(wrap.min(max_text.max(1.0)))),
+                None => elided(painter, s, font, fg, max_text),
+            },
             pady,
         };
         let mut items = Vec::new();
@@ -320,20 +350,46 @@ impl PopupBodyLayout {
                 }
             }
             Some(usage) => {
+                if usage.limits.is_empty() {
+                    items.push(label(
+                        NO_LIMITS,
+                        theme::FONT_HEAD,
+                        theme::TEXT_MUTED,
+                        None,
+                        (4.0, 6.0),
+                    ));
+                }
                 for limit in &usage.limits {
                     let status = theme::status_color_hex(limit.utilization);
                     let percent = round_percent(limit.utilization);
-                    let reset = format!("Resets in {}", format_until(limit.resets_at));
-                    items.push(Item::Card {
-                        label: text(painter, &limit.label, theme::FONT_HEAD, config.accent, None),
-                        percent: text(
+                    let percent = text(
+                        painter,
+                        &format!("{percent}%"),
+                        theme::FONT_PCT,
+                        status,
+                        None,
+                    );
+                    let card_width = max_text - 2.0 * CARD_PADX;
+                    let reset = limit.resets_at.map(|reset| {
+                        let reset = format!("Resets in {}", format_until(Some(reset)));
+                        elided(
                             painter,
-                            &format!("{percent}%"),
-                            theme::FONT_PCT,
-                            status,
-                            None,
+                            &reset,
+                            theme::FONT_BODY,
+                            theme::TEXT_MUTED,
+                            card_width,
+                        )
+                    });
+                    items.push(Item::Card {
+                        label: elided(
+                            painter,
+                            &limit.label,
+                            theme::FONT_HEAD,
+                            config.accent,
+                            card_width - label_width(&percent),
                         ),
-                        reset: text(painter, &reset, theme::FONT_BODY, theme::TEXT_MUTED, None),
+                        percent,
+                        reset,
                         utilization: limit.utilization,
                     });
                 }
@@ -371,7 +427,8 @@ impl PopupBodyLayout {
         let width = items
             .iter()
             .map(Item::width)
-            .fold(WIDTH - 2.0 * (PAD + 1.0), f32::max);
+            .fold(WIDTH - 2.0 * (PAD + 1.0), f32::max)
+            .min(max_width);
         let height = 8.0 + items.iter().map(Item::height).sum::<f32>() + PAD;
         Self {
             items,
@@ -380,14 +437,47 @@ impl PopupBodyLayout {
         }
     }
 
-    fn paint(self, painter: &Painter, origin: Pos2, width: f32) {
+    fn paint_scrolled(&self, ui: &mut Ui, view: Rect) -> egui::scroll_area::ScrollAreaOutput<()> {
+        let mut scroll_ui = ui.new_child(UiBuilder::new().max_rect(view));
+        scroll_ui.set_clip_rect(view);
+        scroll_ui.style_mut().visuals = egui::Visuals::dark();
+        scroll_ui.spacing_mut().scroll = egui::style::ScrollStyle {
+            bar_outer_margin: 3.0,
+            bar_width: 8.0,
+            floating_width: 8.0,
+            dormant_background_opacity: 1.0,
+            dormant_handle_opacity: 1.0,
+            active_handle_opacity: 1.0,
+            ..egui::style::ScrollStyle::floating()
+        };
+        ScrollArea::vertical()
+            .id_salt("usage_body")
+            .min_scrolled_height(0.0)
+            .max_height(view.height())
+            .auto_shrink([false, false])
+            .show(&mut scroll_ui, |ui| {
+                ui.set_min_size(vec2(view.width(), self.height));
+                let origin = ui.max_rect().min + vec2(PAD, 8.0);
+                self.paint(ui.painter(), origin, view.width() - 2.0 * PAD);
+            })
+    }
+
+    fn paint(&self, painter: &Painter, origin: Pos2, width: f32) {
         let mut y = origin.y;
-        for item in self.items {
+        let clip = painter.clip_rect();
+        for item in &self.items {
             let height = item.height();
+            if y > clip.bottom() {
+                break;
+            }
+            if y + height < clip.top() {
+                y += height;
+                continue;
+            }
             match item {
                 Item::Label { galley, pady } => {
                     let pos = pos2(origin.x, y + pady.0) + Vec2::splat(LABEL_INSET);
-                    painter.galley(pos, galley, Color32::PLACEHOLDER);
+                    painter.galley(pos, Arc::clone(galley), Color32::PLACEHOLDER);
                 }
                 Item::Card {
                     label,
@@ -398,22 +488,26 @@ impl PopupBodyLayout {
                     let card = Rect::from_min_size(pos2(origin.x, y), vec2(width, height - 10.0));
                     painter.rect_filled(card, 0, color(theme::CARD));
                     let inner = card.shrink2(vec2(CARD_PADX, CARD_PADY));
-                    let head = label_height(&label).max(label_height(&percent));
+                    let head = label_height(label).max(label_height(percent));
                     let centered = |g: &Galley| inner.top() + (head - label_height(g)) / 2.0;
-                    let label_pos = pos2(inner.left(), centered(&label));
+                    let label_pos = pos2(inner.left(), centered(label));
                     let percent_x = inner.right() - percent.size().x - 2.0 * LABEL_INSET;
-                    let percent_pos = pos2(percent_x, centered(&percent));
+                    let percent_pos = pos2(percent_x, centered(percent));
                     let bar_y = inner.top() + head + 10.0;
                     let reset_pos = pos2(inner.left(), bar_y + BAR_HEIGHT + 8.0);
-                    paint_bar(painter, pos2(inner.left(), bar_y), utilization);
-                    for (pos, galley) in [
-                        (label_pos, label),
-                        (percent_pos, percent),
-                        (reset_pos, reset),
-                    ] {
+                    paint_bar(
+                        painter,
+                        pos2(inner.left(), bar_y),
+                        inner.width().min(BAR_WIDTH),
+                        *utilization,
+                    );
+                    for (pos, galley) in [(label_pos, label), (percent_pos, percent)]
+                        .into_iter()
+                        .chain(reset.as_ref().map(|reset| (reset_pos, reset)))
+                    {
                         painter.galley(
                             pos + Vec2::splat(LABEL_INSET),
-                            galley,
+                            Arc::clone(galley),
                             Color32::PLACEHOLDER,
                         );
                     }
@@ -435,7 +529,10 @@ impl Item {
                 ..
             } => {
                 let head = label_width(label) + label_width(percent);
-                BAR_WIDTH.max(head).max(label_width(reset)) + 2.0 * CARD_PADX
+                BAR_WIDTH
+                    .max(head)
+                    .max(reset.as_deref().map_or(0.0, label_width))
+                    + 2.0 * CARD_PADX
             }
         }
     }
@@ -450,20 +547,22 @@ impl Item {
                 ..
             } => {
                 let head = label_height(label).max(label_height(percent));
-                let bar = 10.0 + BAR_HEIGHT + 8.0;
-                2.0 * CARD_PADY + head + bar + label_height(reset) + 10.0
+                let reset = reset
+                    .as_deref()
+                    .map_or(0.0, |reset| 8.0 + label_height(reset));
+                2.0 * CARD_PADY + head + 10.0 + BAR_HEIGHT + reset + 10.0
             }
         }
     }
 }
 
-fn paint_bar(painter: &Painter, origin: Pos2, utilization: f64) {
+fn paint_bar(painter: &Painter, origin: Pos2, width: f32, utilization: f64) {
     let radius = BAR_HEIGHT / 2.0;
-    let track = Rect::from_min_size(origin, vec2(BAR_WIDTH, BAR_HEIGHT));
+    let track = Rect::from_min_size(origin, vec2(width, BAR_HEIGHT));
     painter.rect_filled(track, radius, color(theme::TRACK));
     let value = utilization.clamp(0.0, 1.0) as f32;
     if value > 0.0 {
-        let width = (BAR_WIDTH * value).floor().max(BAR_HEIGHT);
+        let width = (width * value).floor().max(BAR_HEIGHT).min(width);
         let fill = Rect::from_min_size(origin, vec2(width, BAR_HEIGHT));
         painter.rect_filled(fill, radius, color(theme::status_color_hex(utilization)));
     }
@@ -480,6 +579,20 @@ fn label_height(galley: &Galley) -> f32 {
 fn text(painter: &Painter, s: &str, font: Font, fg: &str, wrap: Option<f32>) -> Arc<Galley> {
     let wrap = wrap.unwrap_or(f32::INFINITY);
     painter.layout(s.to_owned(), font_id(font), color(fg), wrap)
+}
+
+fn elided(painter: &Painter, value: &str, font: Font, fg: &str, width: f32) -> Arc<Galley> {
+    let last = value.floor_char_boundary(value.len().min(4096));
+    let value = if last < value.len() {
+        format!("{}…", &value[..last])
+    } else {
+        value.to_owned()
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(value, font_id(font), color(fg));
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
 }
 
 fn font_id(font: Font) -> FontId {
@@ -527,32 +640,358 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
-fn home_position(ctx: &egui::Context, size: Vec2) -> Pos2 {
-    // SAFETY: MonitorFromPoint takes a POINT by value and a valid flag, returning an HMONITOR or null.
-    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    let mut dpi = 96u32;
-    if !monitor.is_null() {
-        let (mut dpi_x, mut dpi_y) = (0, 0);
-        // SAFETY: monitor is a non-null HMONITOR from MonitorFromPoint and &mut dpi_x/&mut dpi_y are writable.
-        let hr = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
-        if hr >= 0 && dpi_x > 0 {
-            dpi = dpi_x;
-        }
+fn window_size(content: Vec2, available: Vec2) -> Vec2 {
+    (content + vec2(2.0 * (PAD + 1.0), TITLEBAR_HEIGHT + 2.0))
+        .ceil()
+        .min(available)
+}
+
+fn needs_resize(current: Vec2, requested: Vec2, scale: f32) -> bool {
+    (current * scale).round() != (requested * scale).round()
+}
+
+fn clamp_position(desired: Pos2, size: Vec2, work: Rect) -> Pos2 {
+    desired.min(work.max - size).max(work.min)
+}
+
+fn resize_position(outer: Rect, size: Vec2, scale: f32, work: Rect) -> Pos2 {
+    let physical_size = (size * scale).round();
+    let anchor = pos2(
+        outer.left() * scale,
+        outer.bottom() * scale - physical_size.y,
+    );
+    clamp_position(anchor, physical_size, work) / scale
+}
+
+struct MonitorLayout {
+    work: Rect,
+    screen: Rect,
+    scale: f32,
+}
+
+impl MonitorLayout {
+    fn available_size(&self, scale: f32, placed: bool) -> Vec2 {
+        let size_scale = if placed { scale } else { scale.max(self.scale) };
+        (self.work.size() / size_scale).floor()
     }
-    // SAFETY: GetSystemMetrics takes only a metric index and has no pointer preconditions.
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    // SAFETY: GetSystemMetrics takes only a metric index and has no pointer preconditions.
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let screen_px = vec2(screen_w as f32, screen_h as f32);
-    let scale = dpi as f32 / 96.0;
-    let pos = (screen_px / scale - size - vec2(20.0, 60.0)).max(Vec2::ZERO);
-    (pos * scale / ctx.pixels_per_point()).to_pos2()
+
+    fn home_position(&self, size: Vec2) -> Pos2 {
+        let physical_size = (size * self.scale).round();
+        clamp_position(
+            self.screen.max - physical_size - vec2(20.0, 60.0) * self.scale,
+            physical_size,
+            self.work,
+        )
+    }
+}
+
+fn monitor_layout(frame: &eframe::Frame, placed: bool) -> MonitorLayout {
+    let primary = || {
+        // SAFETY: MonitorFromPoint takes a position by value and a valid default flag.
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+    };
+    let monitor = if placed
+        && let Ok(handle) = frame.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        // SAFETY: The handle belongs to the live eframe window and the flag is valid.
+        unsafe { MonitorFromWindow(handle.hwnd.get() as _, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        primary()
+    };
+    monitor_info(monitor)
+        .or_else(|| monitor_info(primary()))
+        .unwrap_or_else(|| {
+            let size = frame
+                .winit_window()
+                .and_then(|window| window.primary_monitor())
+                .map(|monitor| {
+                    let size = monitor.size();
+                    vec2(size.width as f32, size.height as f32)
+                })
+                .unwrap_or(vec2(800.0, 600.0));
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            MonitorLayout {
+                work: screen,
+                screen,
+                scale: 1.0,
+            }
+        })
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MonitorLayout> {
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The monitor is non-null and info is writable with the required size.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let (mut dpi_x, mut dpi_y) = (96, 96);
+    // SAFETY: The monitor is non-null and the two DPI outputs are writable.
+    let result = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let scale = if result >= 0 && dpi_x > 0 {
+        dpi_x as f32 / 96.0
+    } else {
+        1.0
+    };
+    let rect = |r: RECT| {
+        Rect::from_min_max(
+            pos2(r.left as f32, r.top as f32),
+            pos2(r.right as f32, r.bottom as f32),
+        )
+    };
+    Some(MonitorLayout {
+        work: rect(info.rcWork),
+        screen: rect(info.rcMonitor),
+        scale,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Logo, ProviderError, Usage, UsageProvider};
+
+    static CONFIG: WidgetConfig = WidgetConfig {
+        app_name: "Test",
+        tray_name: "Test",
+        display_name: "Test",
+        popup_title: "Test",
+        tooltip_name: "Test",
+        accent: "#dddddd",
+        accent_hover: "#eeeeee",
+        logo: Logo {
+            svg: b"",
+            scale: 1.0,
+        },
+        refresh_interval: Duration::from_secs(60),
+    };
+
+    fn snapshot(count: usize, reset: bool) -> Snapshot {
+        let fetched_at = chrono::Utc::now();
+        let limits = (1..=count)
+            .map(|index| crate::UsageLimit {
+                key: index.to_string(),
+                label: format!("Window {index}"),
+                short_label: index.to_string(),
+                utilization: 0.25,
+                resets_at: reset.then_some(fetched_at),
+                severity: "normal".into(),
+                is_active: true,
+            })
+            .collect();
+        Snapshot {
+            usage: Some(Usage {
+                limits,
+                fetched_at,
+                primary_key: None,
+                details: vec!["Plan · Test".into()],
+            }),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn fits_regular_bodies_and_caps_many_windows() {
+        let ctx = egui::Context::default();
+        let work = Rect::from_min_size(pos2(-1250.0, 40.0), vec2(1200.0, 680.0));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, work.size())),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            for count in [0, 1, 3, 300] {
+                let content = PopupBodyLayout::layout(ui.painter(), &CONFIG, &snapshot(count, true), work.width());
+                let size = window_size(vec2(content.width, content.height), work.size());
+                let pos = clamp_position(pos2(-300.0, 425.0) - vec2(0.0, size.y), size, work);
+                assert!(work.contains_rect(Rect::from_min_size(pos, size)));
+                assert_eq!(size.x, if count == 0 { WIDTH } else { WRAP_WIDTH + 2.0 * (PAD + 1.0) });
+                assert_eq!(size.y == work.height(), count == 300);
+                assert_eq!(content.items.len(), count.max(1) + 2);
+                if count == 0 {
+                    assert!(matches!(&content.items[0], Item::Label { galley, .. } if galley.job.text == NO_LIMITS));
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn rounded_window_sizes_converge_and_stay_within_the_work_area() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for points in 100..=1500 {
+                let size = vec2(points as f32, points as f32);
+                let pixels = (size * scale).round();
+                let origin = pos2(9999.0, -1800.0);
+                let actual = Rect::from_min_size(origin, pixels) / scale;
+                let oversized = Rect::from_min_size(origin, pixels + vec2(1.0, 1.0)) / scale;
+                assert!(
+                    !needs_resize(actual.size(), size, scale),
+                    "{points} at {scale}"
+                );
+                assert!(
+                    needs_resize(oversized.size(), size, scale),
+                    "{points} at {scale}"
+                );
+
+                let work = Rect::from_min_size(origin, vec2(points as f32, points as f32));
+                let capped = window_size(vec2(6000.0, 36000.0), (work.size() / scale).floor());
+                let capped_pixels = (capped * scale).round();
+                let position = clamp_position(work.max, capped_pixels, work);
+                assert!(work.contains_rect(Rect::from_min_size(position, capped_pixels)));
+            }
+        }
+    }
+
+    #[test]
+    fn fits_before_and_after_moving_from_a_higher_dpi_monitor() {
+        let monitor = MonitorLayout {
+            work: Rect::from_min_size(Pos2::ZERO, vec2(2560.0, 1392.0)),
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(2560.0, 1440.0)),
+            scale: 1.0,
+        };
+        let initial_scale = 1.5;
+        for (height, expected_height, expected_bottom) in
+            [(1000.0, 1038.0, 1380.0), (36000.0, 1392.0, 1392.0)]
+        {
+            let content = vec2(348.0, height);
+            let initial = window_size(content, monitor.available_size(initial_scale, false));
+            let initial_pixels = (initial * initial_scale).round();
+            assert_eq!(initial_pixels.y, 1392.0);
+            assert!(!needs_resize(
+                initial_pixels / initial_scale,
+                initial,
+                initial_scale
+            ));
+
+            let placed = Rect::from_min_size(
+                monitor.home_position(initial),
+                (initial * monitor.scale).round(),
+            );
+            let target = window_size(content, monitor.available_size(monitor.scale, true));
+            assert!(needs_resize(placed.size(), target, monitor.scale));
+            let position = resize_position(placed, target, monitor.scale, monitor.work);
+            let fitted = Rect::from_min_size(position, target);
+
+            assert_eq!(fitted.size(), vec2(382.0, expected_height));
+            assert_eq!(fitted.left(), placed.left());
+            assert_eq!(fitted.bottom(), expected_bottom);
+            assert!(monitor.work.contains_rect(fitted));
+            assert!(!needs_resize(fitted.size(), target, monitor.scale));
+        }
+    }
+
+    #[test]
+    fn keeps_resize_anchor_inside_scaled_work_areas() {
+        let scale = 1.25;
+        let screen = Rect::from_min_size(pos2(-1800.0, -40.0), vec2(1600.0, 900.0));
+        for work in [
+            Rect::from_min_max(screen.min + vec2(48.0, 0.0), screen.max),
+            Rect::from_min_max(screen.min + vec2(0.0, 48.0), screen.max),
+            Rect::from_min_max(screen.min, screen.max - vec2(48.0, 0.0)),
+            Rect::from_min_max(screen.min, screen.max - vec2(0.0, 48.0)),
+        ] {
+            let work = work / scale;
+            let fit = window_size(vec2(6000.0, 36000.0), work.size().floor());
+            let clamped = clamp_position(work.min - vec2(40.0, 200.0), fit, work);
+            assert_eq!(clamped, work.min);
+            assert!(work.contains_rect(Rect::from_min_size(clamped, fit)));
+
+            let size = vec2(382.0, 460.0);
+            let bottom = work.bottom() - 60.0;
+            let anchor = pos2(work.left() + 50.0, bottom - size.y);
+            let clamped = clamp_position(anchor, size, work);
+            assert_eq!(clamped.x, anchor.x);
+            assert!((clamped.y + size.y - bottom).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn elides_long_labels_and_removes_reset_spacing() {
+        let ctx = egui::Context::default();
+        let mut no_reset = snapshot(1, false);
+        no_reset.usage.as_mut().unwrap().limits[0].label = "Long label".repeat(1000);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = |snapshot: &Snapshot| {
+                PopupBodyLayout::layout(ui.painter(), &CONFIG, snapshot, 500.0)
+            };
+            let card = layout(&no_reset);
+            let [
+                Item::Card {
+                    label, reset: None, ..
+                },
+                ..,
+            ] = card.items.as_slice()
+            else {
+                panic!("expected a card without reset text");
+            };
+            assert!(label.elided);
+            assert!(window_size(vec2(card.width, card.height), vec2(500.0, 600.0)).x <= 500.0);
+            no_reset.usage.as_mut().unwrap().limits[0].label = "Window 1".into();
+            let with_reset = layout(&snapshot(1, true));
+            let [
+                Item::Card {
+                    reset: Some(reset), ..
+                },
+                ..,
+            ] = with_reset.items.as_slice()
+            else {
+                panic!("expected a reset");
+            };
+            let difference = with_reset.items[0].height() - layout(&no_reset).items[0].height();
+            assert!((difference - 8.0 - label_height(reset)).abs() < 0.01);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn scrolling_reaches_last_window_and_updated_row() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(1.0, 37.0), vec2(378.0, 640.0));
+        let snapshot = snapshot(300, true);
+        let run = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(view.expand(50.0)),
+                events,
+                ..Default::default()
+            };
+            let mut range = (0.0, 0.0);
+            let mut output = ctx.run_ui(input, |ui| {
+                let content = PopupBodyLayout::layout(ui.painter(), &CONFIG, &snapshot, WIDTH);
+                let scroll = content.paint_scrolled(ui, view);
+                range = (
+                    scroll.state.clamped_offset().y,
+                    content.height - view.height(),
+                );
+            });
+            output.textures_delta.clear();
+            (output, range)
+        };
+        run(vec![egui::Event::PointerMoved(view.center())]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -100_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![wheel]);
+        for _ in 0..11 {
+            run(vec![]);
+        }
+        let (output, (offset, end)) = run(vec![]);
+        assert!((offset - end).abs() < 1.0, "{offset} vs {end}");
+        for expected in ["Window 300", "Updated ·"] {
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with(expected))
+            }), "{expected}");
+        }
+    }
 
     #[test]
     fn titlebar_drag_excludes_refresh_and_close() {
@@ -562,20 +1001,6 @@ mod tests {
                 unreachable!()
             }
         }
-        static CONFIG: WidgetConfig = WidgetConfig {
-            app_name: "Test",
-            tray_name: "Test",
-            display_name: "Test",
-            popup_title: "Test",
-            tooltip_name: "Test",
-            accent: "#dddddd",
-            accent_hover: "#eeeeee",
-            logo: Logo {
-                svg: b"",
-                scale: 1.0,
-            },
-            refresh_interval: Duration::from_secs(60),
-        };
 
         for (x, drag, close) in [
             (100.0, true, false),

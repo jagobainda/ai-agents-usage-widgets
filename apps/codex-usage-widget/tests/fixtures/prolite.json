@@ -1,0 +1,16 @@
+{
+  "rateLimits": {
+    "limitId": "codex",
+    "primary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": null},
+    "secondary": null,
+    "planType": "prolite"
+  },
+  "rateLimitsByLimitId": {
+    "codex": {
+      "limitId": "codex",
+      "primary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": null},
+      "secondary": null,
+      "planType": "prolite"
+    }
+  }
+}

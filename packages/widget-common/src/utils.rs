@@ -9,6 +9,40 @@ use serde_json::Value;
 const WEEK: i64 = 7 * 24 * 60;
 const DAY: i64 = 24 * 60;
 
+pub fn readable_limit_name(key: &str) -> Option<String> {
+    let mut words = String::new();
+    let mut previous = None;
+    let mut chars = key.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() || matches!(ch, '_' | '-') {
+            if !words.is_empty() && !words.ends_with(' ') {
+                words.push(' ');
+            }
+            previous = None;
+            continue;
+        }
+        let starts_word = ch.is_uppercase()
+            && previous.is_some_and(|prev: char| {
+                prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || prev.is_uppercase() && chars.peek().is_some_and(|next| next.is_lowercase())
+            });
+        if starts_word {
+            words.push(' ');
+        }
+        if words.is_empty() || words.ends_with(' ') {
+            words.extend(ch.to_uppercase());
+        } else {
+            words.extend(ch.to_lowercase());
+        }
+        previous = Some(ch);
+    }
+    while words.ends_with(' ') {
+        words.pop();
+    }
+    (!words.is_empty()).then_some(words)
+}
+
 pub fn parse_iso_datetime(value: Option<&Value>) -> Option<DateTime<Utc>> {
     let text = value?.as_str().filter(|s| !s.is_empty())?;
     if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
@@ -187,6 +221,13 @@ pub fn ascii_json(json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_names_split_snake_kebab_and_camel_case() {
+        for key in ["future_quota", "future-quota", "futureQuota"] {
+            assert_eq!(readable_limit_name(key).as_deref(), Some("Future Quota"));
+        }
+    }
     use chrono::Duration;
     use serde_json::json;
 

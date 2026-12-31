@@ -1,21 +1,32 @@
 use chrono::Utc;
 use serde_json::Value;
-use widget_common::utils::{datetime_from_unix, duration_label, duration_short_label};
+use widget_common::utils::{
+    datetime_from_unix, duration_label, duration_short_label, py_int, readable_limit_name,
+};
 use widget_common::{Usage, UsageLimit};
 
 use crate::value_text::display_value;
 use widget_common::utils::truthy;
 
-fn percentage(value: Option<&Value>) -> f64 {
+fn percentage(value: &Value) -> Option<f64> {
     let value = match value {
-        Some(Value::Number(value)) => value.as_f64(),
-        Some(Value::String(text)) => parse_float(text.trim()),
+        Value::Number(value) => value.as_f64(),
+        Value::String(text) => parse_float(text.trim()),
         _ => None,
-    };
-    match value {
-        Some(value) if value.is_nan() => 1.0,
-        Some(value) => value.clamp(0.0, 100.0) / 100.0,
-        None => 0.0,
+    }?;
+    value.is_finite().then(|| value.clamp(0.0, 100.0))
+}
+
+fn utilization(window: &Value, known: bool) -> Option<f64> {
+    window.as_object()?;
+    match window.get("usedPercent") {
+        None | Some(Value::Null) if known => Some(0.0),
+        Some(percent) => percentage(percent).map(|used| used / 100.0),
+        None if window.get("limit").and_then(Value::as_str) != Some("unlimited") => window
+            .get("remainingPercent")
+            .and_then(percentage)
+            .map(|remaining| (100.0 - remaining) / 100.0),
+        None => None,
     }
 }
 
@@ -70,27 +81,30 @@ fn readable_name(value: &str) -> Option<String> {
     Some(output)
 }
 
-fn snapshots(payload: &Value) -> Vec<(String, &Value)> {
-    if let Some(buckets) = payload
+fn snapshots(payload: &Value) -> Option<Vec<(String, &Value)>> {
+    let buckets = payload
         .get("rateLimitsByLimitId")
-        .and_then(Value::as_object)
-        .filter(|buckets| !buckets.is_empty())
-    {
-        return buckets
-            .iter()
-            .filter(|(_, snapshot)| snapshot.as_object().is_some())
-            .map(|(key, snapshot)| {
-                let fallback = if key.is_empty() { "limit" } else { key };
-                (limit_id(snapshot, fallback), snapshot)
-            })
-            .collect();
-    }
-    payload
-        .get("rateLimits")
-        .filter(|snapshot| snapshot.as_object().is_some())
-        .map(|snapshot| (limit_id(snapshot, "codex"), snapshot))
+        .and_then(Value::as_object);
+    let mut snapshots: Vec<_> = buckets
         .into_iter()
-        .collect()
+        .flatten()
+        .filter(|(_, snapshot)| snapshot.is_object())
+        .map(|(key, snapshot)| {
+            let fallback = if key.is_empty() { "limit" } else { key };
+            (limit_id(snapshot, fallback), snapshot)
+        })
+        .collect();
+    if snapshots.is_empty() {
+        if let Some(snapshot) = payload
+            .get("rateLimits")
+            .filter(|snapshot| snapshot.is_object())
+        {
+            snapshots.push((limit_id(snapshot, "codex"), snapshot));
+        } else if buckets.is_none() {
+            return None;
+        }
+    }
+    Some(snapshots)
 }
 
 fn limit_id(snapshot: &Value, fallback: &str) -> String {
@@ -113,13 +127,15 @@ fn credits_detail(credits: &Value) -> Option<String> {
     None
 }
 
-pub fn parse_rate_limits_response(payload: &Value) -> Usage {
+pub fn parse_rate_limits_response(payload: &Value) -> Option<Usage> {
     let payload = payload
         .get("result")
         .filter(|result| result.as_object().is_some())
         .unwrap_or(payload);
-    let snapshots = snapshots(payload);
+    let snapshots = snapshots(payload)?;
     let mut limits = Vec::new();
+    let mut unknown = Vec::new();
+    let mut first_key = None;
     let mut primary_key = None;
     let mut plan = None;
     let mut credits = None;
@@ -150,23 +166,25 @@ pub fn parse_rate_limits_response(payload: &Value) -> Usage {
         let known_slots = ["primary", "secondary"];
         let known_windows = known_slots
             .into_iter()
-            .filter_map(|slot| snapshot.get(slot).map(|window| (slot, window)));
-        let future_windows =
-            snapshot
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(slot, window)| {
-                    (!known_slots.contains(&slot.as_str()) && window.get("usedPercent").is_some())
-                        .then_some((slot.as_str(), window))
-                });
-        for (slot, window) in known_windows.chain(future_windows) {
-            if window.as_object().is_none() {
+            .filter_map(|slot| Some((slot, snapshot.get(slot)?, true)));
+        let future_windows = snapshot
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(slot, _)| !known_slots.contains(&slot.as_str()))
+            .map(|(slot, window)| (slot.as_str(), window, false));
+        for (slot, window, known) in known_windows.chain(future_windows) {
+            let Some(utilization) = utilization(window, known) else {
                 continue;
-            }
+            };
             let minutes = window.get("windowDurationMins");
-            let mut label = duration_label(minutes);
-            let mut short_label = duration_short_label(minutes);
+            let (mut label, mut short_label) =
+                if !known && py_int(minutes).is_none_or(|minutes| minutes <= 0) {
+                    let label = readable_limit_name(slot).unwrap_or_else(|| "Usage window".into());
+                    (label.clone(), label)
+                } else {
+                    (duration_label(minutes), duration_short_label(minutes))
+                };
             if let Some(name) = &name {
                 label.push_str(" · ");
                 label.push_str(name);
@@ -177,11 +195,13 @@ pub fn parse_rate_limits_response(payload: &Value) -> Usage {
             if slot == "primary" && (primary_key.is_none() || is_codex) {
                 primary_key = Some(key.clone());
             }
-            limits.push(UsageLimit {
+            first_key.get_or_insert_with(|| key.clone());
+            let ordered = if known { &mut limits } else { &mut unknown };
+            ordered.push(UsageLimit {
                 key,
                 label,
                 short_label,
-                utilization: percentage(window.get("usedPercent")),
+                utilization,
                 resets_at: datetime_from_unix(window.get("resetsAt")),
                 severity: if reached { "reached" } else { "normal" }.into(),
                 is_active: true,
@@ -192,12 +212,15 @@ pub fn parse_rate_limits_response(payload: &Value) -> Usage {
     if any_limit_reached {
         details.push("A usage limit has been reached".into());
     }
-    Usage {
+    limits.extend(unknown);
+    let primary_key = primary_key
+        .or_else(|| first_key.filter(|key| limits.first().is_some_and(|limit| &limit.key != key)));
+    Some(Usage {
         limits,
         fetched_at: Utc::now(),
         primary_key,
         details,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -206,7 +229,7 @@ mod tests {
     use serde_json::json;
 
     fn parse(fixture: &str) -> Usage {
-        parse_rate_limits_response(&serde_json::from_str(fixture).unwrap())
+        parse_rate_limits_response(&serde_json::from_str(fixture).unwrap()).unwrap()
     }
 
     #[test]
@@ -251,6 +274,68 @@ mod tests {
     }
 
     #[test]
+    fn prolite_has_only_a_weekly_window() {
+        let usage = parse(include_str!("../tests/fixtures/prolite.json"));
+        assert_eq!(usage.limits.len(), 1);
+        assert_eq!(usage.primary().unwrap().label, "7-day window");
+        assert_eq!(usage.details, ["Plan · Prolite"]);
+    }
+
+    #[test]
+    fn shows_individual_spend_limits_and_skips_malformed_percentages() {
+        let usage = parse_rate_limits_response(&json!({"rateLimits": {
+            "primary": {"usedPercent": false},
+            "secondary": null,
+            "broken": {"usedPercent": "NaN"},
+            "individualLimit": {"limit": "10", "used": "5", "remainingPercent": 50, "resetsAt": 17},
+            "unlimited": {"limit": "unlimited", "remainingPercent": 100}
+        }}))
+        .unwrap();
+        assert_eq!(usage.limits.len(), 1);
+        let limit = usage.primary().unwrap();
+        assert_eq!(limit.label, "Individual Limit");
+        assert_eq!(limit.utilization, 0.5);
+        assert_eq!(limit.resets_at.unwrap().timestamp(), 17);
+    }
+
+    #[test]
+    fn null_used_percent_defaults_to_zero_for_known_slots() {
+        let usage = parse_rate_limits_response(&json!({"rateLimits": {
+            "primary": {"usedPercent": null},
+            "secondary": {"usedPercent": null},
+            "future": {"usedPercent": null}
+        }}))
+        .unwrap();
+
+        assert_eq!(
+            usage
+                .limits
+                .iter()
+                .map(|limit| (limit.key.as_str(), limit.utilization))
+                .collect::<Vec<_>>(),
+            [("codex:primary", 0.0), ("codex:secondary", 0.0)]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_legacy_snapshot_and_accepts_empty_containers() {
+        let usage = parse_rate_limits_response(&json!({
+            "rateLimitsByLimitId": {"codex": null},
+            "rateLimits": {"planType": "plus"}
+        }))
+        .unwrap();
+        assert!(usage.limits.is_empty());
+        assert_eq!(usage.details, ["Plan · Plus"]);
+        assert!(
+            parse_rate_limits_response(&json!({"rateLimitsByLimitId": {}}))
+                .unwrap()
+                .limits
+                .is_empty()
+        );
+        assert!(parse_rate_limits_response(&json!({})).is_none());
+    }
+
+    #[test]
     fn unix_timestamp_conversion() {
         let converted = datetime_from_unix(Some(&json!(0))).unwrap();
         assert_eq!(converted.timezone(), Utc);
@@ -283,14 +368,14 @@ mod tests {
             keys,
             [
                 "z-first:primary",
+                "codex:primary",
                 "z-first:z-future",
-                "z-first:a-future",
-                "codex:primary"
+                "z-first:a-future"
             ]
         );
         assert_eq!(usage.limits[0].label, "5-hour window · Z First");
-        assert_eq!(usage.limits[1].utilization, 1.0);
-        assert_eq!(usage.limits[2].utilization, 0.0);
+        assert_eq!(usage.limits[2].utilization, 1.0);
+        assert_eq!(usage.limits[3].utilization, 0.0);
         let primary = usage.primary().unwrap();
         assert_eq!(primary.key, "codex:primary");
         assert_eq!(primary.utilization, 0.15);

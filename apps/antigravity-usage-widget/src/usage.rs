@@ -7,16 +7,11 @@ use widget_common::utils::parse_iso_datetime;
 use widget_common::{Usage, UsageLimit};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AntigravityUsageError {
-    Payload(String),
-    Empty(String),
-}
+pub struct AntigravityUsageError(String);
 
 impl fmt::Display for AntigravityUsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Payload(msg) | Self::Empty(msg) => f.write_str(msg),
-        }
+        f.write_str(&self.0)
     }
 }
 
@@ -159,13 +154,13 @@ struct ParsedBucket {
 
 pub fn parse_usage_response(payload: &Value) -> Result<Usage, AntigravityUsageError> {
     let Some(payload_obj) = payload.as_object() else {
-        return Err(AntigravityUsageError::Payload(
+        return Err(AntigravityUsageError(
             "Antigravity CLI returned an invalid payload.".to_string(),
         ));
     };
 
     let Some(command) = payload_obj.get("command").and_then(Value::as_object) else {
-        return Err(AntigravityUsageError::Payload(
+        return Err(AntigravityUsageError(
             "Antigravity CLI response is missing command data.".to_string(),
         ));
     };
@@ -174,19 +169,19 @@ pub fn parse_usage_response(payload: &Value) -> Result<Usage, AntigravityUsageEr
         && !command_name.is_null()
         && command_name.as_str() != Some("usage")
     {
-        return Err(AntigravityUsageError::Payload(
+        return Err(AntigravityUsageError(
             "Antigravity CLI returned an unexpected command.".to_string(),
         ));
     }
 
     let Some(data) = command.get("data").and_then(Value::as_object) else {
-        return Err(AntigravityUsageError::Payload(
+        return Err(AntigravityUsageError(
             "Antigravity CLI response is missing usage data.".to_string(),
         ));
     };
 
     let Some(groups) = data.get("groups").and_then(Value::as_array) else {
-        return Err(AntigravityUsageError::Payload(
+        return Err(AntigravityUsageError(
             "Antigravity CLI response is missing usage groups.".to_string(),
         ));
     };
@@ -241,14 +236,10 @@ pub fn parse_usage_response(payload: &Value) -> Result<Usage, AntigravityUsageEr
         }
     }
 
-    if parsed_groups.is_empty() {
-        return Err(AntigravityUsageError::Empty(
-            "Antigravity CLI returned no usage windows.".to_string(),
-        ));
-    }
-
     let multiple_groups = parsed_groups.len() > 1;
     let mut limits = Vec::new();
+    let mut unknown = Vec::new();
+    let mut first_key = None;
     let mut seen_keys = HashSet::new();
     let mut primary_key: Option<String> = None;
 
@@ -279,7 +270,13 @@ pub fn parse_usage_response(payload: &Value) -> Result<Usage, AntigravityUsageEr
                 primary_key = Some(key.clone());
             }
 
-            limits.push(UsageLimit {
+            first_key.get_or_insert_with(|| key.clone());
+            let ordered = if entry.order == 4 {
+                &mut unknown
+            } else {
+                &mut limits
+            };
+            ordered.push(UsageLimit {
                 key,
                 label,
                 short_label,
@@ -295,7 +292,8 @@ pub fn parse_usage_response(payload: &Value) -> Result<Usage, AntigravityUsageEr
         }
     }
 
-    let primary_key = primary_key.or_else(|| limits.first().map(|limit| limit.key.clone()));
+    limits.extend(unknown);
+    let primary_key = primary_key.or(first_key);
 
     Ok(Usage {
         limits,
@@ -442,7 +440,34 @@ mod tests {
     }
 
     #[test]
-    fn test_rejects_incompatible_and_empty_payloads() {
+    fn keeps_valid_unknown_buckets_even_without_window_metadata() {
+        let mut groups = json!([{
+            "name": "First",
+            "buckets": [{"remaining_fraction": 0.5}, {"remaining_fraction": true}]
+        }]);
+        let parse = |groups| {
+            parse_usage_response(&json!({"command": {"data": {"groups": groups}}})).unwrap()
+        };
+        let usage = parse(groups.clone());
+        assert_eq!(usage.limits.len(), 1);
+        assert_eq!(usage.limits[0].label, "Usage window");
+
+        groups.as_array_mut().unwrap().push(json!({
+            "name": "Second",
+            "buckets": [{"window": "weekly", "remaining_fraction": 0.25}]
+        }));
+        let usage = parse(groups);
+        let labels: Vec<_> = usage
+            .limits
+            .iter()
+            .map(|limit| limit.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Weekly window · Second", "Usage window · First"]);
+        assert_eq!(usage.primary().unwrap().key, "antigravity:group-0-usage-0");
+    }
+
+    #[test]
+    fn test_distinguishes_incompatible_and_empty_payloads() {
         for bad in [
             json!(null),
             json!({}),
@@ -450,22 +475,14 @@ mod tests {
             json!({"command": {"name": "credits", "data": {"groups": []}}}),
             json!({"command": {"name": "usage", "data": {}}}),
         ] {
-            let err = parse_usage_response(&bad).unwrap_err();
-            assert!(
-                matches!(err, AntigravityUsageError::Payload(_)),
-                "expected Payload error for {bad:?}, got {err:?}"
-            );
+            assert!(parse_usage_response(&bad).is_err());
         }
 
         for empty in [
             json!({"command": {"name": "usage", "data": {"groups": []}}}),
             json!({"command": {"name": "usage", "data": {"groups": [{"name": "G", "buckets": [{"remaining_fraction": true}]}]}}}),
         ] {
-            let err = parse_usage_response(&empty).unwrap_err();
-            assert!(
-                matches!(err, AntigravityUsageError::Empty(_)),
-                "expected Empty error for {empty:?}, got {err:?}"
-            );
+            assert!(parse_usage_response(&empty).unwrap().limits.is_empty());
         }
     }
 }

@@ -25,11 +25,14 @@ impl CodexProvider {
 
 impl UsageProvider for CodexProvider {
     fn fetch_usage(&self) -> Result<Usage, ProviderError> {
+        let mut restarted = false;
         let result = self
             .client
-            .request("account/rateLimits/read", None, None)
+            .request("account/rateLimits/read", None, None, &mut restarted)
             .map_err(provider_error)?;
-        let usage = parse_rate_limits_response(&result);
+        let usage = parse_rate_limits_response(&result).ok_or_else(|| {
+            ProviderError::new("Codex App Server returned an incompatible usage response.")
+        })?;
         if !usage.limits.is_empty() {
             return Ok(usage);
         }
@@ -38,20 +41,18 @@ impl UsageProvider for CodexProvider {
             "account/read",
             Some(json!({"refreshToken": false})),
             Some(0),
+            &mut restarted,
         ) {
-            Ok(account) => Some(account),
-            Err(AppServerError::Rpc { .. }) => None,
+            Ok(account) => account,
+            Err(AppServerError::Rpc { sign_in: false, .. }) => return Ok(usage),
             Err(error) => return Err(provider_error(error)),
         };
-        if let Some(account) = account
-            && account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
+        if account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
             && account.get("account").is_none_or(|value| value.is_null())
         {
             return Err(ProviderError::new(SIGN_IN));
         }
-        Err(ProviderError::new(
-            "Codex App Server returned no usage windows.",
-        ))
+        Ok(usage)
     }
 
     fn close(&self) {

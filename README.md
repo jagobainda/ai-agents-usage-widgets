@@ -16,9 +16,9 @@ Independent Windows system tray widgets for monitoring **Claude Code**,
 **OpenAI Codex**, **OpenCode Go**, **Kimi Code**, and **Google Antigravity**
 usage.
 
-Each widget displays the percentage used directly in its tray icon. Open it to
-view every available usage window, the time remaining until each reset, and
-when the data was last updated.
+The tray icon shows the percentage used in the primary window when available.
+Open it to view every reported usage window, any reset times, and when the
+data was last updated. See [Windows UI behavior](docs/windows-ui.md#popup-lifecycle-and-position).
 
 <br>
 
@@ -36,8 +36,8 @@ The links below download the signed installers of the latest version.
 | --- | --- | --- |
 | **Claude Usage Widget** | Claude Code usage windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/ClaudeUsageWidget-Setup-2.0.1.exe) |
 | **Codex Usage Widget** | Account limits exposed by Codex CLI | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/CodexUsageWidget-Setup-2.0.1.exe) |
-| **OpenCode Usage Widget** | OpenCode Go five-hour, weekly, and monthly windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/OpenCodeUsageWidget-Setup-2.0.1.exe) |
-| **Kimi Usage Widget** | Kimi Code five-hour, weekly, and monthly windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/KimiUsageWidget-Setup-2.0.1.exe) |
+| **OpenCode Usage Widget** | Usage limits exposed by OpenCode Go | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/OpenCodeUsageWidget-Setup-2.0.1.exe) |
+| **Kimi Usage Widget** | Usage limits exposed by Kimi Code | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/KimiUsageWidget-Setup-2.0.1.exe) |
 | **Antigravity Usage Widget** | Google Antigravity model group quotas exposed by `agy` | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/AntigravityUsageWidget-Setup-2.0.1.exe) |
 
 To install a widget:
@@ -80,7 +80,8 @@ codex --version
 ```
 
 The widget communicates with `codex app-server`, the official Codex protocol,
-and never accesses the credential file (`~/.codex/auth.json`) directly.
+and uses only file modification metadata to detect session changes. See
+[provider integration](docs/provider-integration.md#usage-limits-and-session-changes).
 
 ### OpenCode Usage Widget
 
@@ -111,10 +112,9 @@ kimi login
 ```
 
 The widget reuses the existing Kimi Code OAuth session and displays the same
-account windows as the CLI's `/usage` command. The weekly window only appears
-for legacy plans that include it. The widget also reports five-hour and shared
-monthly usage, respects `KIMI_CODE_HOME`, and supports both the `.com` and
-`.ai` regions.
+usage windows the service reports for the account, including separate shared
+and Code monthly limits when both are available. It respects `KIMI_CODE_HOME`
+and supports both the `.com` and `.ai` regions.
 
 ### Antigravity Usage Widget
 
@@ -128,12 +128,11 @@ agy
 The widget queries `agy --print /usage --output-format json`, which reuses your
 existing Antigravity session without accessing credentials directly, creating
 conversations, or consuming quota. The widget displays all returned model groups
-and usage windows with their reset times.
+and usage windows with any available reset times.
 
 ## Usage
 
-- The number in the tray icon shows the percentage used in the primary window.
-- Open the icon to view every window and its reset time.
+- Open the tray icon to view the reported windows and their available reset times.
 - Select **Refresh now** to request an immediate update.
 - Use the tray menu to open the details or quit the widget.
 - If an update fails, the popup keeps the last valid data and displays the

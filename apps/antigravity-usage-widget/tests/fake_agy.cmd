@@ -12,6 +12,11 @@ if "%~1"=="noisy-sample" (
     exit /b 0
 )
 
+if "%~1"=="empty" (
+    echo {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}
+    exit /b 0
+)
+
 if "%~1"=="env" (
     echo {"status":"SUCCESS","value":"%AGY_CLI_DISABLE_AUTO_UPDATE%"}
     exit /b 0

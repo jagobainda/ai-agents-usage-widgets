@@ -431,6 +431,17 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_groups_survive_cli_and_provider() {
+        use crate::provider::AntigravityProvider;
+        use widget_common::UsageProvider;
+
+        let client =
+            AntigravityCLIClient::with_command(fake_agy_command("empty"), Duration::from_secs(5));
+        let provider = AntigravityProvider::with_client(Box::new(client));
+        assert!(provider.fetch_usage().unwrap().limits.is_empty());
+    }
+
+    #[test]
     fn test_extracts_json_after_non_json_log_lines() {
         let client = AntigravityCLIClient::with_command(
             fake_agy_command("noisy-sample"),

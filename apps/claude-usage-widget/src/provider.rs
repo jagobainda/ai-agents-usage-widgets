@@ -6,8 +6,14 @@ use crate::api;
 use crate::auth::{AuthError, Credentials, OAuthToken};
 use crate::http::{self, ClaudeRequest, ClaudeResponse};
 
+#[derive(Clone, PartialEq, Eq)]
+struct CachedToken {
+    source: OAuthToken,
+    token: OAuthToken,
+}
+
 pub struct ClaudeProvider {
-    token: Mutex<Option<OAuthToken>>,
+    token: Mutex<Option<CachedToken>>,
     credentials: Credentials,
     client: widget_common::http::Client,
 }
@@ -31,23 +37,28 @@ impl ClaudeProvider {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let initial = match cached {
-            Some(token) => token,
-            None => load()?,
-        };
-        let (usage, updated) = match api::fetch_usage(initial.clone(), &send) {
-            Err(AuthError::RefreshRejected) => api::fetch_usage(load()?, &send)?,
+        let mut source = load()?;
+        let mut initial = cached
+            .as_ref()
+            .filter(|cached| cached.source == source)
+            .map_or_else(|| source.clone(), |cached| cached.token.clone());
+        let (usage, token) = match api::fetch_usage(initial.clone(), &send) {
+            Err(AuthError::RefreshRejected) => {
+                source = load()?;
+                initial = source.clone();
+                api::fetch_usage(initial.clone(), &send)?
+            }
             result => result?,
         };
-        self.store_token(&initial, updated);
-        Ok(usage)
-    }
-
-    fn store_token(&self, initial: &OAuthToken, updated: OAuthToken) {
         let mut cache = self.token.lock().unwrap_or_else(|error| error.into_inner());
-        if cache.as_ref().is_none_or(|current| current == initial) {
-            *cache = Some(updated);
+        if *cache == cached
+            || cache
+                .as_ref()
+                .is_some_and(|current| current.source == source && current.token == initial)
+        {
+            *cache = Some(CachedToken { source, token });
         }
+        Ok(usage)
     }
 }
 
@@ -209,7 +220,7 @@ mod tests {
             .map_err(provider_error)
             .unwrap();
         script.assert_done();
-        assert_eq!(usage.primary_key.as_deref(), Some("session"));
+        assert_eq!(usage.primary_key.as_deref(), Some("five_hour"));
         assert_eq!(usage.primary().unwrap().key, "five_hour");
         assert!(usage.details.is_empty());
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -218,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_the_cached_token_until_refresh_is_rejected_then_reloads_the_file() {
+    fn reloads_credentials_again_when_refresh_is_rejected() {
         let dir = tempdir().unwrap();
         let path = dir.path().join(".claude/.credentials.json");
         write_credentials(&path, "cached", "previous", 4_102_444_800_000);
@@ -259,7 +270,86 @@ mod tests {
             .unwrap();
         assert_eq!(usage.primary().unwrap().key, "session");
         retry.assert_done();
-        assert_eq!(reads.get(), 2);
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn uses_new_credentials_on_account_switch_and_caches_keyring_rotation() {
+        let dir = tempdir().unwrap();
+        let credentials = credentials(dir.path());
+        let provider = ClaudeProvider::new();
+        let raw = RefCell::new(serde_json::json!({
+            "accessToken": "expired",
+            "refreshToken": "first",
+            "expiresAt": 0
+        }));
+        let load = || credentials.load_with("tester", |_, _| Some(raw.borrow().to_string()));
+        let script = Script::new([
+            Exchange::post("first", StatusCode::OK, r#"{"access_token":"replacement"}"#),
+            Exchange::get("replacement", StatusCode::OK, CURRENT),
+            Exchange::get("replacement", StatusCode::OK, CURRENT),
+            Exchange::get("switched", StatusCode::OK, LEGACY),
+        ]);
+
+        for _ in 0..2 {
+            assert!(
+                provider
+                    .fetch_with(load, |request| script.send(request))
+                    .is_ok()
+            );
+        }
+        *raw.borrow_mut() = serde_json::json!({
+            "accessToken": "switched",
+            "refreshToken": "second",
+            "expiresAt": 4_102_444_800_000_i64
+        });
+        let usage = provider
+            .fetch_with(load, |request| script.send(request))
+            .map_err(provider_error)
+            .unwrap();
+        assert_eq!(usage.primary().unwrap().key, "five_hour");
+        script.assert_done();
+    }
+
+    #[test]
+    fn caches_keyring_rotation_after_an_overlapping_fetch_stores_the_original_token() {
+        let dir = tempdir().unwrap();
+        let credentials = credentials(dir.path());
+        let provider = ClaudeProvider::new();
+        let raw = serde_json::json!({
+            "accessToken": "original",
+            "refreshToken": "refresh",
+            "expiresAt": 4_102_444_800_000_i64
+        });
+        let load = || credentials.load_with("tester", |_, _| Some(raw.to_string()));
+        let unrotated = Script::new([Exchange::get("original", StatusCode::OK, CURRENT)]);
+        let rotating = Script::new([
+            Exchange::get("original", StatusCode::UNAUTHORIZED, "{}"),
+            Exchange::post("refresh", StatusCode::OK, r#"{"access_token":"rotated"}"#),
+            Exchange::get("rotated", StatusCode::OK, CURRENT),
+        ]);
+
+        provider
+            .fetch_with(load, |request| {
+                let response = rotating.send(request)?;
+                if response.status == StatusCode::UNAUTHORIZED {
+                    provider
+                        .fetch_with(load, |request| unrotated.send(request))
+                        .map_err(provider_error)?;
+                }
+                Ok(response)
+            })
+            .map_err(provider_error)
+            .unwrap();
+
+        unrotated.assert_done();
+        rotating.assert_done();
+        let follow_up = Script::new([Exchange::get("rotated", StatusCode::OK, CURRENT)]);
+        provider
+            .fetch_with(load, |request| follow_up.send(request))
+            .map_err(provider_error)
+            .unwrap();
+        follow_up.assert_done();
     }
 
     #[test]

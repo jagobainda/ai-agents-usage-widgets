@@ -40,13 +40,22 @@ and clears it on return. See the
 [popup lifecycle](../packages/widget-common/src/popup.rs).
 
 The popup opens off-screen to fit its contents before it moves into place
-and takes focus. Its first position uses the primary screen size in
-96-DPI units, subtracts the popup size and offsets of 20 on the right and
-60 at the bottom, and clamps to the screen origin before converting to the
-window's points. Once placed, a resize keeps the left and bottom edges when
-the outer rectangle is available. Preserve the off-screen first layout and
-the bottom anchor so content changes do not move the lower edge. See
-[`fit_window` and `home_position`](../packages/widget-common/src/popup.rs).
+and takes focus. Its first position uses the primary monitor with offsets of
+20 on the right and 60 at the bottom in 96-DPI units. Resizing keeps the
+left and bottom edges where the current monitor work area allows it.
+The work area bounds the width and height at the current DPI, including
+after dragging to another monitor. Long labels are elided. When the body
+exceeds the available height, it scrolls by wheel or by dragging the
+scrollbar in the right padding while the title bar stays fixed. Content
+that fits uses the original spacing and has no scrollbar. See the
+[popup layout](../packages/widget-common/src/popup.rs).
+
+A limit with no reset date omits its reset row and spacing. The tray tooltip
+includes a reset footer when the primary window has a reset date. When a
+valid response contains no windows, the popup displays
+`No usage limits reported.` followed by available details and the update
+time. The tray tooltip displays the same status, and the icon uses a neutral
+dash. See [provider integration](provider-integration.md#usage-limits-and-session-changes).
 
 ## Popup spacing, fonts and progress
 

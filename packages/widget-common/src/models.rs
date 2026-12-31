@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
 
+pub(crate) const NO_LIMITS: &str = "No usage limits reported.";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageLimit {
     pub key: String,

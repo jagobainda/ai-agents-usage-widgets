@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::WidgetConfig;
 use crate::icons::{self, RgbaImage};
-use crate::models::Usage;
+use crate::models::{NO_LIMITS, Usage};
 use crate::provider::UsageProvider;
 use crate::utils::format_until;
 use crate::utils::round_percent;
@@ -54,6 +54,9 @@ pub(crate) fn format_tray_title(header: &str, summary: &str, footer: &str) -> St
 }
 
 fn format_usage_title(tooltip_name: &str, usage: &Usage) -> String {
+    if usage.limits.is_empty() {
+        return format_tray_title(tooltip_name, NO_LIMITS, "");
+    }
     let summary = usage
         .limits
         .iter()
@@ -63,14 +66,17 @@ fn format_usage_title(tooltip_name: &str, usage: &Usage) -> String {
         })
         .collect::<Vec<_>>()
         .join("  ·  ");
-    let footer = match usage.primary() {
-        Some(primary) => format!(
-            "{} reset: {}",
-            primary.short_label,
-            format_until(primary.resets_at)
-        ),
-        None => String::new(),
-    };
+    let footer = usage
+        .primary()
+        .and_then(|primary| {
+            let reset = primary.resets_at?;
+            Some(format!(
+                "{} reset: {}",
+                primary.short_label,
+                format_until(Some(reset))
+            ))
+        })
+        .unwrap_or_default();
     format_tray_title(tooltip_name, &summary, &footer)
 }
 
@@ -474,6 +480,22 @@ mod tests {
         fn fetch_usage(&self) -> Result<Usage, ProviderError> {
             Ok(sample_multi_group_usage())
         }
+    }
+
+    #[test]
+    fn tray_title_reports_no_limits_and_omits_missing_reset() {
+        let mut usage = sample_multi_group_usage();
+        usage.limits.truncate(1);
+        usage.limits[0].resets_at = None;
+        assert_eq!(
+            format_usage_title("Widget", &usage),
+            "Widget\nGemini 5h: 3%"
+        );
+        usage.limits.clear();
+        assert_eq!(
+            format_usage_title("Widget", &usage),
+            "Widget\nNo usage limits reported."
+        );
     }
 
     #[test]

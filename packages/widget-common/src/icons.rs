@@ -42,8 +42,10 @@ struct TextLayout {
 }
 
 pub fn usage_icon(usage: &Usage, color: &str) -> RgbaImage {
-    let utilization = usage.primary().map_or(0.0, |limit| limit.utilization);
-    let percent = round_percent(utilization);
+    let Some(limit) = usage.primary() else {
+        return make_icon("–", theme::NEUTRAL);
+    };
+    let percent = round_percent(limit.utilization);
     make_icon(&percent.to_string(), color)
 }
 
@@ -237,6 +239,14 @@ mod tests {
             limits: Vec::new(),
             ..usage(0.0)
         };
+        assert_eq!(
+            usage_icon(&empty_usage, "#D97757"),
+            make_icon("–", theme::NEUTRAL)
+        );
+        assert_ne!(
+            usage_icon(&empty_usage, "#D97757"),
+            usage_icon(&usage(0.0), "#D97757")
+        );
         for image in [
             loading_icon(),
             error_icon(),
