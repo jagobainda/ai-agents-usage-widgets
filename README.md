@@ -34,11 +34,11 @@ The links below download the signed installers of the latest version.
 
 | Widget | Information displayed | Installer |
 | --- | --- | --- |
-| **Claude Usage Widget** | Claude Code usage windows | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/ClaudeUsageWidget-Setup-2.0.1.exe) |
-| **Codex Usage Widget** | Account limits exposed by Codex CLI | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/CodexUsageWidget-Setup-2.0.1.exe) |
-| **OpenCode Usage Widget** | Usage limits exposed by OpenCode Go | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/OpenCodeUsageWidget-Setup-2.0.1.exe) |
-| **Kimi Usage Widget** | Usage limits exposed by Kimi Code | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/KimiUsageWidget-Setup-2.0.1.exe) |
-| **Antigravity Usage Widget** | Google Antigravity model group quotas exposed by `agy` | [Download version 2.0.1](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.1/AntigravityUsageWidget-Setup-2.0.1.exe) |
+| **Claude Usage Widget** | Claude Code usage windows | [Download version 2.0.2](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.2/ClaudeUsageWidget-Setup-2.0.2.exe) |
+| **Codex Usage Widget** | Account limits exposed by Codex CLI | [Download version 2.0.2](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.2/CodexUsageWidget-Setup-2.0.2.exe) |
+| **OpenCode Usage Widget** | Usage limits exposed by OpenCode Go | [Download version 2.0.2](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.2/OpenCodeUsageWidget-Setup-2.0.2.exe) |
+| **Kimi Usage Widget** | Usage limits exposed by Kimi Code | [Download version 2.0.2](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.2/KimiUsageWidget-Setup-2.0.2.exe) |
+| **Antigravity Usage Widget** | Google Antigravity model group quotas exposed by `agy` | [Download version 2.0.2](https://github.com/jagobainda/ai-agents-usage-widgets/releases/download/v2.0.2/AntigravityUsageWidget-Setup-2.0.2.exe) |
 
 To install a widget:
 
@@ -188,7 +188,7 @@ installers. Run the following commands from the repository root:
 ```powershell
 cargo build --workspace --locked
 cargo run -p claude-usage-widget
-.\scripts\build-release.ps1 -App all -Version "2.0.1" -Installer
+.\scripts\build-release.ps1 -App all -Version "2.0.2" -Installer
 ```
 
 Cargo builds the executables in `target\debug\`. The release script writes
